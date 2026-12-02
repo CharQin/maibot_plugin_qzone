@@ -7,7 +7,7 @@
 ## 安装与第一次验证
 
 1. 本版面向 **MaiBot 1.4.9 / maibot-plugin-sdk 2.23.0 / Python 3.12+**，不是老式 `BasePlugin` 插件。先确认麦麦已经可以通过 **SnowLuma** 或 **NapCat 插件版适配器**收发 QQ 消息。仅有 QQ 官方机器人适配器不够。
-2. 把整个 `maibot_qzone` 文件夹放到**当前麦麦实例**的 `plugins/` 下。最终应直接看到 `plugins/maibot_qzone/plugin.py` 和同层的 `_manifest.json`，不要多套一层目录。压缩包可以直接解压到 `plugins/`。
+2. 把插件目录放到**当前麦麦实例**的 `plugins/` 下。最终应直接看到 `plugins/maibot_qzone/plugin.py` 和同层的 `_manifest.json`，不要多套一层目录。GitHub 源码仓库的根目录本身就是插件目录，克隆后可将仓库文件夹改名为 `maibot_qzone`；安装 ZIP 解压后已经自带 `maibot_qzone` 文件夹。
 3. 重启麦麦，在 WebUI 的插件管理页找到「QQ 空间」。`aiofiles`、`apilmoji`、`croniter`、`beautifulsoup4`、`json5` 等非宿主自带依赖已经放在安装包的 `_vendor/` 中，由插件启动时自动加入模块路径；安装 ZIP 后无需执行 `pip install`，也不会再进入宿主依赖准备队列。仅 `aiohttp`、`pydantic` 和 `Pillow` 使用 MaiBot 自带环境，并已在 `_manifest.json` 中声明。SDK 随对应版本的麦麦提供。
 4. 在插件配置中选择 `connection.adapter`：SnowLuma 填 `snowluma`（默认），NapCat 填 `napcat`。`connection.backend` 先保留 `web`。把允许发帖、删帖、看访客的**操作者 QQ 号**填入 `plugin.admins`，不要填群号。留空时无人能执行这些管理命令。
 5. 在 QQ 聊天里先发 `/空间帮助`（不联网），再发 `/看说说 @自己的QQ号 1`（将文字换成实际数字）。WebUI 的「QQ 空间连接」可核对麦麦实际连接的账号；「QQ 空间好友动态」提供只读预览。
@@ -52,7 +52,7 @@
 
 ## 验证与来源
 
-从本目录的上一级执行 `python -m unittest discover -s maibot_qzone/tests -v`。测试使用真实 SDK、模拟宿主 RPC 和本地 HTTP 服务，不需要或使用任何 QQ 凭据。覆盖双后端、鉴权、编号、发帖及删帖、回复、图片、定时任务和卡片渲染。真实 QQ 接口结果仍取决于账号权限、登录状态及协议端实现。
+在仓库根目录执行 `python -m unittest discover -s tests -v`。测试使用真实 SDK、模拟宿主 RPC 和本地 HTTP 服务，不需要或使用任何 QQ 凭据。覆盖双后端、鉴权、编号、发帖及删帖、回复、图片、定时任务和卡片渲染。真实 QQ 接口结果仍取决于账号权限、登录状态及协议端实现。
 
 - 原项目：[饰乐 / astrbot_plugin_qzone](https://github.com/Zhalstar/astrbot_plugin_qzone)，移植保留协议处理、数据模型、卡片代码及资源；许可证见 `LICENSE`。本适配仓库：[CharQin / maibot_plugin_qzone](https://github.com/CharQin/maibot_plugin_qzone)；Manifest 的 `repository` 指向本适配仓库，`homepage` 指向原作。
 - 移植依据：[MaiBot v1.4.9](https://github.com/Mai-with-u/MaiBot/tree/v1.4.9)、[SnowLuma 适配器](https://github.com/Mai-with-u/MaiBot-SnowLuma-Adapter)、[NapCat 适配器](https://github.com/Mai-with-u/MaiBot-Napcat-Adapter)。
