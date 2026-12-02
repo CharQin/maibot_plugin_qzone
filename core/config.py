@@ -102,7 +102,7 @@ class General(PluginConfigBase):
         widget="switch",
     )
     config_version: str = _ui_field(
-        "1.0.5",
+        "1.0.6",
         label="配置版本",
         hint="配置结构版本，由插件自动维护，请勿手动修改。",
         hidden=True,
@@ -231,10 +231,11 @@ class AI(PluginConfigBase):
     history_count: int = _ui_field(
         0,
         label="参考消息条数",
-        hint="AI 写帖时最多引用的聊天消息总数；0 表示不读取聊天记录。",
+        hint="AI 写帖时最多引用的聊天消息总数，范围 0～1000；0 表示不读取聊天记录。",
         widget="number",
+        step=1,
         ge=0,
-        le=50,
+        le=1000,
     )
     allow_view_tool: bool = _ui_field(
         False,
@@ -495,10 +496,10 @@ def _migrate_legacy_config(data: Any) -> Any:
     if not isinstance(plugin, dict):
         return migrated
     version = _version_tuple(plugin.get("config_version"))
-    if version >= (1, 0, 5):
+    if version >= (1, 0, 6):
         return migrated
     if version >= (1, 0, 4):
-        plugin["config_version"] = "1.0.5"
+        plugin["config_version"] = "1.0.6"
         return migrated
 
     comment = migrated.get("comment")
@@ -547,7 +548,7 @@ def _migrate_legacy_config(data: Any) -> Any:
                 repeat = "daily"
             schedule[f"{prefix}_repeat"] = repeat
 
-    plugin["config_version"] = "1.0.5"
+    plugin["config_version"] = "1.0.6"
     return migrated
 
 

@@ -3,7 +3,7 @@
 
 [plugin]                         # 基础设置
 enabled = true                   # 是否启用插件
-config_version = "1.0.5"         # 配置结构版本，请勿手动修改
+config_version = "1.0.6"         # 配置结构版本，请勿手动修改
 admins = []                      # 管理员 QQ 号，允许发帖、删帖和查看访客
 
 [connection]                     # 连接设置
@@ -23,7 +23,7 @@ comment_prompt = "给这条说说写一句自然、贴合内容的评论。"  # 
 reply_prompt = "结合说说正文，简短回复指定评论。"          # 回评提示词
 history_stream = ""              # 定时写帖参考的单个聊天流
 history_all_streams = false      # 是否改为参考全部活跃聊天流
-history_count = 0                # 参考消息总条数
+history_count = 0                # 参考消息总条数（0～1000）
 allow_view_tool = false          # 是否允许 AI 主动读取空间说说
 
 [comment]                        # 自动评论

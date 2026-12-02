@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from pydantic import ValidationError
+
 from aiohttp import web
 from maibot_sdk.config import generate_plugin_config_schema
 from maibot_sdk.context import PluginContext, PluginPaths
@@ -401,6 +403,12 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             model_field["choices"], ["__host_default__", "default", "writer"]
         )
 
+    def test_history_count_accepts_400(self):
+        settings = Settings.model_validate({"ai": {"history_count": 400}})
+        self.assertEqual(settings.ai.history_count, 400)
+        with self.assertRaises(ValidationError):
+            Settings.model_validate({"ai": {"history_count": 1001}})
+
     def test_legacy_config_migration_and_new_schedule(self):
         settings = Settings.model_validate(
             {
@@ -412,7 +420,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(settings.plugin.config_version, "1.0.5")
+        self.assertEqual(settings.plugin.config_version, "1.0.6")
         self.assertEqual(settings.comment.read_prob_permille, 350)
         self.assertTrue(settings.schedule.publish_enabled)
         self.assertEqual(settings.schedule.publish_repeat, "weekdays")
@@ -440,7 +448,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v103.plugin.config_version, "1.0.5")
+        self.assertEqual(v103.plugin.config_version, "1.0.6")
         self.assertEqual(v103.schedule.publish_repeat, "daily")
         self.assertEqual(v103.schedule.comment_repeat, "tuesday")
 
@@ -454,7 +462,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v104.plugin.config_version, "1.0.5")
+        self.assertEqual(v104.plugin.config_version, "1.0.6")
         self.assertEqual(v104.schedule.publish_repeat, "friday")
         self.assertEqual(v104.schedule.publish_offset_before, 0)
         self.assertEqual(v104.schedule.publish_offset_after, 0)
