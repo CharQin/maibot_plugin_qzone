@@ -109,8 +109,14 @@ class General(PluginConfigBase):
     )
     admins: list[str] = _ui_list_field(
         label="管理员 QQ 号",
-        hint="允许发帖、删帖和查看访客的操作者 QQ 号，不是群号。",
+        hint="允许直接发帖、删帖、查看访客和审核稿件的 QQ 号，不是群号。写说说与读说说均需审核。",
         placeholder="输入 QQ 号后按回车",
+    )
+    review_notify_stream: str = _ui_field(
+        "",
+        label="审核通知聊天流",
+        hint="新稿件提交后额外通知到的聊天流；留空则只在提交会话中提示，管理员也可随时发送“审核列表”查看。",
+        widget="chat-stream",
     )
 
 

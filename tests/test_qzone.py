@@ -24,6 +24,7 @@ class Host:
     def __init__(self):
         self.actions = []
         self.sent = []
+        self.sent_images = []
         self.calls = []
         self.history = None
         self.llm_prompts = []
@@ -47,6 +48,9 @@ class Host:
         self.calls.append(cap)
         if cap == "send.text":
             self.sent.append(args["text"])
+            return {"success": True}
+        if cap == "send.image":
+            self.sent_images.append(args["image_base64"])
             return {"success": True}
         if cap == "api.call":
             assert args["api_name"].endswith("-adapter.adapter.napcat.action.call")
@@ -161,7 +165,14 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_config_update("self", self.cfg, "1.0.0")
 
     async def test_denied_before_network(self):
-        for verb in ["发说说 测试", "写说说", "删说说 1", "查看访客"]:
+        for verb in [
+            "发说说 测试",
+            "删说说 1",
+            "查看访客",
+            "审核列表",
+            "过稿 1",
+            "拒稿 1",
+        ]:
             await self.cmd(verb, user="33333")
             self.assertIn("管理员", self.host.sent[-1])
         self.assertFalse(self.host.actions)
@@ -196,19 +207,90 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.cmd("赞说说 @22222 1")
         self.assertIn("已点赞", self.host.sent[-1])
         await self.cmd("评说说 1")
+        self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertEqual(
+            [k for k, _ in self.host.actions].count("comment_qzone"), 0
+        )
+        await self.cmd("过稿 1")
         self.assertIn("已评论并点赞", self.host.sent[-1])
         self.assertIn("阳光很好", self.host.sent[-1])
         await self.cmd("读说说 1")
+        self.assertIn("没有可提交评论", self.host.sent[-1])
         self.assertEqual([k for k, _ in self.host.actions].count("comment_qzone"), 1)
 
     async def test_write_and_reply_excludes_self(self):
         await self.cmd("写说说 春天")
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+        await self.cmd("过稿 1")
         self.assertEqual(
             dict(self.host.actions)["send_qzone_msg"]["content"], "阳光很好。"
         )
         await self.cmd("回复评论 1 -1")
         self.assertIn("已回复 访客", self.host.sent[-1])
         self.assertEqual(dict(self.host.actions)["comment_qzone"]["comment_id"], "c")
+
+    async def test_non_admin_submissions_reject_and_withdraw(self):
+        await self.cmd("写说说 春天", user="33333")
+        self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+        await self.cmd("审核列表")
+        self.assertIn("#1", self.host.sent[-1])
+        await self.cmd("拒稿 1 内容需要调整")
+        self.assertIn("已拒绝稿件#1", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+        await self.cmd("写说说 春天", user="33333")
+        await self.cmd("撤稿 2", user="44444")
+        self.assertIn("只能撤回自己", self.host.sent[-1])
+        await self.cmd("撤稿 2", user="33333")
+        self.assertIn("已撤回稿件#2", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+    async def test_review_queue_survives_reload(self):
+        await self.cmd("写说说 持久化", user="33333")
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+        await self.reload()
+        await self.cmd("审核列表")
+        self.assertIn("#1", self.host.sent[-1])
+        await self.cmd("过稿 1")
+        self.assertEqual(
+            dict(self.host.actions)["send_qzone_msg"]["content"], "阳光很好。"
+        )
+
+    async def test_non_admin_comment_waits_for_approval(self):
+        await self.cmd("查看说说 @22222 1", user="33333")
+        await self.cmd("读说说 1", user="33333")
+        self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertEqual(
+            [k for k, _ in self.host.actions].count("comment_qzone"), 0
+        )
+        await self.cmd("过稿 1")
+        self.assertIn("已评论并点赞", self.host.sent[-1])
+        self.assertEqual(
+            [k for k, _ in self.host.actions].count("comment_qzone"), 1
+        )
+
+    async def test_queued_write_preserves_images(self):
+        img = {
+            "type": "image",
+            "binary_data_base64": base64.b64encode(b"queued-img").decode(),
+        }
+        await self.cmd(
+            "写说说 带图",
+            user="33333",
+            segments=[
+                {"type": "text", "data": "写说说 带图"},
+                img,
+            ],
+        )
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+        self.assertEqual(len(self.host.sent_images), 1)
+        await self.cmd("过稿 1")
+        self.assertEqual(
+            dict(self.host.actions)["send_qzone_msg"]["images"],
+            ["base64://cXVldWVkLWltZw=="],
+        )
 
     async def test_images_replied_and_inline(self):
         img = {"type": "image", "binary_data_base64": base64.b64encode(b"img").decode()}
@@ -498,6 +580,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sections["comment"]["title"], "自动评论")
         self.assertEqual(sections["schedule"]["title"], "定时任务")
 
+        plugin_fields = sections["plugin"]["fields"]
+        self.assertEqual(plugin_fields["review_notify_stream"]["label"], "审核通知聊天流")
         connection = sections["connection"]["fields"]
         self.assertEqual(connection["adapter"]["label"], "QQ 适配器")
         self.assertEqual(connection["backend"]["label"], "空间接口后端")

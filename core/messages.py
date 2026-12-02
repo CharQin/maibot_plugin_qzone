@@ -6,7 +6,8 @@ from collections import OrderedDict
 from time import monotonic
 
 COMMAND = (
-    r"^/?(?P<verb>空间帮助|查看访客|看说说|查看说说|赞说说|评说说|评论说说|读说说|"
+    r"^/?(?P<verb>空间帮助|查看访客|审核列表|查看稿件|审稿|通过稿件|通过审核|过稿|"
+    r"拒绝稿件|拒绝审核|拒稿|撤稿|看说说|查看说说|赞说说|评说说|评论说说|读说说|"
     r"发说说|写说说|删说说|回评|回复评论)(?=$|\s|\[|@)\s*(?P<args>[\s\S]*)$"
 )
 COMMAND_RE = re.compile(COMMAND)

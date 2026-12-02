@@ -4,6 +4,7 @@ import asyncio
 import base64
 import random
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # Non-runtime dependencies shipped in the ZIP; host packages keep precedence.
@@ -25,17 +26,33 @@ from .core.messages import (
     command_parts,
     feed_args,
 )
+from .core.model import Post
 from .core.post_selections import PostSelections
+from .core.review import ReviewItem, ReviewStore
 from .core.schedule import ScheduleRunner, build_schedule_expression
 from .core.service import QzoneService
 
 PLUGIN_ID = "local.maibot-qzone"
-ADMIN_COMMANDS = {"查看访客", "写说说", "发说说", "删说说"}
+REVIEW_ADMIN_COMMANDS = {
+    "审核列表",
+    "查看稿件",
+    "审稿",
+    "过稿",
+    "通过稿件",
+    "通过审核",
+    "拒稿",
+    "拒绝稿件",
+    "拒绝审核",
+}
+ADMIN_COMMANDS = {"查看访客", "发说说", "删说说", *REVIEW_ADMIN_COMMANDS}
 HELP = (
     "QQ 空间｜从 1 开始编号\n"
-    "看说说 / 赞说说 / 评说说 [@QQ号] [序号或范围]\n"
-    "回评 [短编号] [评论索引]（评论从 0 开始，-1 表示最后一条）\n"
-    "管理员：查看访客、发说说 <正文或图片>、写说说 [主题]、删说说 <短编号>\n"
+    "看说说 / 赞说说 [@QQ号] [序号或范围]\n"
+    "写说说 [主题]：AI 生成后提交管理员审核\n"
+    "评说说 / 读说说 [@QQ号] [序号]：生成评论后提交管理员审核\n"
+    "撤稿 <编号>：撤回自己尚未审核的稿件\n"
+    "管理员：审核列表、查看稿件 <编号>、过稿 <编号>、拒稿 <编号> [理由]\n"
+    "管理员还可直接发说说、删说说和查看访客；回评规则见回评命令。\n"
     "短编号取自你在本会话最近一次看帖或发帖，15 分钟内有效。"
 )
 
@@ -51,6 +68,7 @@ class QzonePlugin(MaiBotPlugin):
         self.renderer = None
         self.selections = PostSelections()
         self.incoming = IncomingImages()
+        self.reviews = None
         self.auto_task = None
         self.available_models: list[str] = []
 
@@ -79,6 +97,9 @@ class QzonePlugin(MaiBotPlugin):
                 self.ctx.paths.runtime_dir,
             )
             self.runtime.temp_dir.mkdir(parents=True, exist_ok=True)
+            self.reviews = ReviewStore(self.ctx.paths.data_dir / "review")
+            if self.reviews.load_error:
+                self.ctx.logger.warning(self.reviews.load_error)
             self.service = QzoneService(self.runtime, LLMAction(self.ctx, cfg.ai))
             self.jobs = ScheduleRunner(self.ctx.logger)
             publish_expression = build_schedule_expression(
@@ -122,6 +143,7 @@ class QzonePlugin(MaiBotPlugin):
             if self.service:
                 await self.service.close()
             self.service = self.jobs = self.renderer = self.auto_task = None
+            self.reviews = None
             self.selections = PostSelections()
             self.incoming = IncomingImages()
 
@@ -163,7 +185,7 @@ class QzonePlugin(MaiBotPlugin):
     @HookHandler(
         "chat.command.before_execute",
         name="qzone_image_input",
-        description="读取管理员发帖附图",
+        description="保存待审核写帖附图和管理员直接发帖附图",
     )
     async def capture_images(
         self, message=None, plugin_id="", matched_groups=None, **kwargs
@@ -172,12 +194,15 @@ class QzonePlugin(MaiBotPlugin):
         sender = str(
             (msg.get("message_info") or {}).get("user_info", {}).get("user_id") or ""
         )
+        verb = (matched_groups or {}).get("verb")
         if (
             plugin_id == PLUGIN_ID
             and self.service
             and msg.get("platform") == "qq"
-            and sender in self.config.plugin.admins
-            and (matched_groups or {}).get("verb") == "发说说"
+            and (
+                verb == "写说说"
+                or (verb == "发说说" and sender in self.config.plugin.admins)
+            )
         ):
             self.incoming.remember(msg)
         return {"action": "continue"}
@@ -231,16 +256,225 @@ class QzonePlugin(MaiBotPlugin):
                 await self.ctx.send.text(answer, stream_id)
         return True, None, True
 
+    @staticmethod
+    def _requester_name(message, user_id):
+        info = (message.get("message_info") or {}).get("user_info") or {}
+        return str(
+            info.get("user_name")
+            or info.get("nickname")
+            or info.get("card")
+            or user_id
+        )
+
+    @staticmethod
+    def _review_id_arg(args):
+        parts = str(args or "").split(maxsplit=1)
+        return parts[0] if parts else None
+
+    @staticmethod
+    def _review_preview(item: ReviewItem, title: str) -> str:
+        created = datetime.fromtimestamp(item.created_at).strftime("%Y-%m-%d %H:%M")
+        kind = "发帖" if item.kind == "publish" else "评论"
+        lines = [
+            f"{title}｜稿件#{item.id}",
+            f"类型：{kind}",
+            f"提交人：{item.requester_name}（{item.requester_id}）",
+            f"提交时间：{created}",
+            f"来源会话：{item.stream_id}",
+        ]
+        if item.kind == "publish":
+            if item.topic:
+                lines.append(f"主题：{item.topic}")
+            lines.append(f"正文：\n{item.content or '（纯图片）'}")
+            if item.image_count:
+                lines.append(f"图片：{item.image_count} 张")
+        else:
+            try:
+                post = Post.model_validate(item.post or {})
+            except Exception:
+                post = Post()
+            lines.extend(
+                [
+                    f"目标：{post.name or post.uin}（{post.uin}）",
+                    f"原说说：\n{(post.text or post.rt_con or '（无正文）')[:1200]}",
+                    f"拟评论：\n{item.content}",
+                ]
+            )
+        lines.append(f"处理：过稿 {item.id} / 拒稿 {item.id} [理由]")
+        return "\n".join(lines)
+
+    async def _send_review_preview(self, item, stream, title):
+        await self.ctx.send.text(self._review_preview(item, title), stream)
+        if item.image_count:
+            for raw in await self.reviews.read_images(item):
+                try:
+                    sent = await self.ctx.send.image(
+                        base64.b64encode(raw).decode("ascii"), stream
+                    )
+                    if not sent:
+                        self.ctx.logger.warning("审核图片发送返回失败")
+                except Exception as exc:
+                    self.ctx.logger.warning("审核图片发送失败：%s", type(exc).__name__)
+
+    async def _announce_review(self, item, stream):
+        await self._send_review_preview(item, stream, "已提交管理员审核")
+        notify_stream = self.config.plugin.review_notify_stream
+        if notify_stream and notify_stream != stream:
+            try:
+                await self._send_review_preview(item, notify_stream, "收到新稿件")
+            except Exception as exc:
+                self.ctx.logger.warning(
+                    "审核通知发送失败：%s", type(exc).__name__
+                )
+
+    async def _notify_review_origin(self, item, text, current_stream):
+        if item.stream_id and item.stream_id != current_stream:
+            try:
+                await self.ctx.send.text(text, item.stream_id)
+            except Exception as exc:
+                self.ctx.logger.warning(
+                    "审核结果通知发送失败：%s", type(exc).__name__
+                )
+
+    async def _queue_publish(self, args, scope, message):
+        stream = scope[1]
+        images = await self.incoming.collect(self.ctx, message, stream)
+        text = await self.service.llm.generate_post(topic=args or None, umo=stream)
+        if not text.strip() and not images:
+            raise ValueError("说说生成失败，本次未提交审核")
+        item = await self.reviews.add(
+            kind="publish",
+            requester_id=scope[2],
+            requester_name=self._requester_name(message, scope[2]),
+            stream_id=stream,
+            content=text,
+            topic=args,
+            images=images,
+        )
+        await self._announce_review(item, stream)
+
+    async def _queue_comments(self, args, scope, message):
+        stream = scope[1]
+        target, pos, count = feed_args(args, 1)
+        posts = await self.service.query_feeds(
+            target_id=target,
+            pos=pos,
+            num=count,
+            with_detail=True,
+            no_self=True,
+            no_commented=True,
+            lookahead=0,
+        )
+        if not posts:
+            return "所选范围没有可提交评论的说说"
+        for post in posts:
+            content = await self.service.llm.generate_comment(post, umo=stream)
+            item = await self.reviews.add(
+                kind="comment",
+                requester_id=scope[2],
+                requester_name=self._requester_name(message, scope[2]),
+                stream_id=stream,
+                content=content,
+                post=post.model_dump(mode="json"),
+            )
+            await self._announce_review(item, stream)
+
+    async def _review_list(self):
+        pending = self.reviews.list_pending()
+        if not pending:
+            return "当前没有待审核稿件"
+        lines = [f"待审核稿件 {len(pending)} 条："]
+        for item in pending[-20:]:
+            label = "发帖" if item.kind == "publish" else "评论"
+            subject = item.content.replace("\n", " ")[:48]
+            lines.append(
+                f"#{item.id}【{label}】{item.requester_name}：{subject or '（图片）'}"
+            )
+        if len(pending) > 20:
+            lines.append("仅显示最近 20 条，请用“查看稿件 <编号>”查看详情。")
+        return "\n".join(lines)
+
+    async def _review_view(self, args, stream):
+        item = self.reviews.get_pending(self._review_id_arg(args))
+        await self._send_review_preview(item, stream, "待审核稿件")
+
+    async def _review_approve(self, args, scope):
+        item = self.reviews.get_pending(self._review_id_arg(args))
+        try:
+            if item.kind == "publish":
+                images = await self.reviews.read_images(item)
+                post = await self.service.publish_post(
+                    text=item.content, images=images
+                )
+                self.selections.remember(scope, [post])
+                await self.reviews.mark(item, "approved", cleanup_images=True)
+                text = f"已通过稿件#{item.id}并发布\n{post.text}"
+            else:
+                post = Post.model_validate(item.post or {})
+                result = await self.service.comment_post(
+                    post,
+                    content=item.content,
+                    umo=item.stream_id,
+                    once=True,
+                )
+                if result:
+                    action = "已评论并点赞" if result[1] else "已评论"
+                    text = f"已通过稿件#{item.id}并{action}：{result[0].content}"
+                    await self.reviews.mark(item, "approved")
+                else:
+                    text = f"稿件#{item.id}未重复发送：该说说已有本账号评论"
+                    await self.reviews.mark(
+                        item,
+                        "approved",
+                        reason="该说说已有本账号评论，未重复发送",
+                    )
+        except Exception as exc:
+            self.ctx.logger.warning("审核稿件#%s执行失败：%s", item.id, exc)
+            raise
+        await self._notify_review_origin(
+            item, "您的稿件已通过。\n" + text, scope[1]
+        )
+        return text
+
+    async def _review_reject(self, args, scope):
+        parts = str(args or "").split(maxsplit=1)
+        item = self.reviews.get_pending(parts[0] if parts else None)
+        reason = parts[1].strip() if len(parts) > 1 else ""
+        await self.reviews.mark(
+            item, "rejected", reason=reason, cleanup_images=True
+        )
+        text = f"已拒绝稿件#{item.id}"
+        if reason:
+            text += f"\n理由：{reason}"
+        user_text = f"您的稿件#{item.id}未通过。"
+        if reason:
+            user_text += f"\n理由：{reason}"
+        await self._notify_review_origin(item, user_text, scope[1])
+        return text
+
+    async def _review_withdraw(self, args, scope):
+        item = self.reviews.withdraw(self._review_id_arg(args), scope[2])
+        return f"已撤回稿件#{item.id}"
+
     async def _run(self, verb, args, scope, message):
         service, stream = self.service, scope[1]
+        if verb == "审核列表":
+            return await self._review_list()
+        if verb in ("查看稿件", "审稿"):
+            return await self._review_view(args, stream)
+        if verb in ("过稿", "通过稿件", "通过审核"):
+            return await self._review_approve(args, scope)
+        if verb in ("拒稿", "拒绝稿件", "拒绝审核"):
+            return await self._review_reject(args, scope)
+        if verb == "撤稿":
+            return await self._review_withdraw(args, scope)
         if verb == "查看访客":
             return await service.view_visitor()
-        if verb in ("发说说", "写说说"):
-            if verb == "发说说":
-                images = await self.incoming.collect(self.ctx, message, stream)
-                post = await service.publish_post(text=args, images=images)
-            else:
-                post = await service.generate_and_publish(topic=args, umo=stream)
+        if verb == "写说说":
+            return await self._queue_publish(args, scope, message)
+        if verb == "发说说":
+            images = await self.incoming.collect(self.ctx, message, stream)
+            post = await service.publish_post(text=args, images=images)
             self.selections.remember(scope, [post])
             return (
                 "已发布（短编号 1）\n" + post.text
@@ -271,18 +505,20 @@ class QzonePlugin(MaiBotPlugin):
                 ) from None
             reply = await service.reply_to_comment(post, comment, umo=stream)
             return f"已回复 {comment.nickname}：{reply.content}"
-        view = verb in ("看说说", "查看说说")
         comment = verb in ("评说说", "读说说", "评论说说")
-        if not (view or comment or verb == "赞说说"):
+        if comment:
+            return await self._queue_comments(args, scope, message)
+        view = verb in ("看说说", "查看说说")
+        if not (view or verb == "赞说说"):
             return HELP
-        target, pos, count = feed_args(args, self.config.display.count if view else 1)
+        target, pos, count = feed_args(
+            args, self.config.display.count if view else 1
+        )
         posts = await service.query_feeds(
             target_id=target,
             pos=pos,
             num=count,
             with_detail=view,
-            no_self=comment,
-            no_commented=comment,
             lookahead=0,
         )
         if view:
@@ -296,19 +532,8 @@ class QzonePlugin(MaiBotPlugin):
         results = []
         for post in posts:
             try:
-                if comment:
-                    result = await service.comment_post(post, once=True, umo=stream)
-                    status = (
-                        (
-                            ("已评论并点赞：" if result[1] else "已评论：")
-                            + result[0].content
-                        )
-                        if result
-                        else "已跳过重复评论"
-                    )
-                else:
-                    await service.like_post(post)
-                    status = "已点赞"
+                await service.like_post(post)
+                status = "已点赞"
             except (ValueError, RuntimeError) as exc:
                 status = str(exc)
             results.append(f"{post.name or post.uin}：{status}")

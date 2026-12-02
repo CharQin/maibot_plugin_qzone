@@ -4,7 +4,8 @@
 [plugin]                         # 基础设置
 enabled = true                   # 是否启用插件
 config_version = "1.0.6"         # 配置结构版本，请勿手动修改
-admins = []                      # 管理员 QQ 号，允许发帖、删帖和查看访客
+admins = []                      # 管理员 QQ 号，允许直接发帖、删帖、查看访客和审核稿件
+review_notify_stream = ""        # 新稿件额外通知到的聊天流；留空只在提交会话提示
 
 [connection]                     # 连接设置
 adapter = "snowluma"             # QQ 适配器：snowluma 或 napcat
