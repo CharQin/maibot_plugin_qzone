@@ -1,0 +1,21 @@
+{
+  "vendor_schema": 1,
+  "strategy": "append-to-sys.path",
+  "host_packages": [
+    "aiohttp",
+    "pydantic",
+    "pillow"
+  ],
+  "vendored_packages": {
+    "aiofiles": "25.1.0",
+    "apilmoji": "0.3.1",
+    "beautifulsoup4": "4.15.0",
+    "croniter": "7.0.0",
+    "emoji": "2.16.0",
+    "json5": "0.17.3",
+    "python-dateutil": "2.9.0.post0",
+    "six": "1.17.0",
+    "soupsieve": "2.8.1",
+    "tzdata": "2026.6"
+  }
+}

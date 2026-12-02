@@ -1,0 +1,10 @@
+apilmoji-0.3.1.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+apilmoji-0.3.1.dist-info/METADATA,sha256=bTYbEnfD7xtBuJDmcKyrpRLrHJqeZ_WPc38yGHeGFjI,3893
+apilmoji-0.3.1.dist-info/RECORD,,
+apilmoji-0.3.1.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+apilmoji-0.3.1.dist-info/WHEEL,sha256=iHtWm8nRfs0VRdCYVXocAWFW8ppjHL-uTJkAdZJKOBM,80
+apilmoji/__init__.py,sha256=vVqI3yNPiPN_0hWBuiJZxkOdrXbhioxZ6AkWvzfffBw,236
+apilmoji/core.py,sha256=Q9B6pJFoKc-JYzoBPSMDhsHuRhUiUyLcFjtZbB-DzTM,6515
+apilmoji/ds.py,sha256=vz_zjNkAtj3EpZ2VC4k3UL_NYXt8evqSz9U34sQ_JQo,1891
+apilmoji/helper.py,sha256=qE9zT47bAwVF8HtwhToXcFZnWkL1jZFJ8M_6UQoRp1w,1990
+apilmoji/source.py,sha256=Xy2xKBifIvV_zQHXsXDogsR9dUAD6rrqynqnyvpGwlc,8779

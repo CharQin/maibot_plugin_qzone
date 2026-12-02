@@ -1,0 +1,18 @@
+# Local MaiBot configuration and runtime state
+config.toml
+
+# Python caches and local virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/
+
+# Packaged release artifacts
+*.zip

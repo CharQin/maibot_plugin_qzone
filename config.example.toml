@@ -1,0 +1,50 @@
+# 麦麦 QQ 空间插件默认配置
+# 管理员示例：admins = ["12345678"]
+
+[plugin]                         # 基础设置
+enabled = true                   # 是否启用插件
+config_version = "1.0.5"         # 配置结构版本，请勿手动修改
+admins = []                      # 管理员 QQ 号，允许发帖、删帖和查看访客
+
+[connection]                     # 连接设置
+adapter = "snowluma"             # QQ 适配器：snowluma 或 napcat
+backend = "web"                  # 空间接口后端：web 或 onebot
+cookie_ttl = 1800                # 登录缓存秒数；0 表示仅缓存到失效
+timeout = 15                     # 单次空间请求超时秒数
+
+[display]                        # 显示设置
+count = 3                        # 默认查看条数
+cards = false                    # 是否发送图文卡片
+
+[ai]                             # AI 设置
+model = ""                       # AI 模型任务；留空使用宿主默认
+post_prompt = "写一条自然、简短的 QQ 空间说说。"          # 自动写帖提示词
+comment_prompt = "给这条说说写一句自然、贴合内容的评论。"  # 评论提示词
+reply_prompt = "结合说说正文，简短回复指定评论。"          # 回评提示词
+history_stream = ""              # 定时写帖参考的单个聊天流
+history_all_streams = false      # 是否改为参考全部活跃聊天流
+history_count = 0                # 参考消息总条数
+allow_view_tool = false          # 是否允许 AI 主动读取空间说说
+
+[comment]                        # 自动评论
+like_when_comment = true         # 评论时自动点赞
+read_prob_permille = 0           # 随机评论概率（千分率，0～1000）
+read_prob = 0.0                  # 旧版概率，仅用于自动迁移
+watch_streams = []               # 触发评论的聊天流
+ignore_users = []                # 自动评论忽略名单（QQ 号）
+
+[schedule]                       # 定时任务
+timezone = "Asia/Shanghai"       # 任务时区
+publish_enabled = false          # 启用定时发帖
+publish_repeat = "daily"         # daily / weekdays / monday ... sunday
+publish_hour = 20                # 发帖小时（0～23）
+publish_minute = 0               # 发帖分钟（0～59）
+publish_offset_before = 0        # 最多提前秒数（0～3600）
+publish_offset_after = 0         # 最多延后秒数（0～3600）
+comment_enabled = false          # 启用定时评论
+comment_repeat = "daily"         # daily / weekdays / monday ... sunday
+comment_hour = 12                # 评论小时（0～23）
+comment_minute = 0               # 评论分钟（0～59）
+publish_cron = ""                # 旧版发帖表达式，仅用于自动迁移
+comment_cron = ""                # 旧版评论表达式，仅用于自动迁移
+notify_stream = ""               # 操作通知聊天流；留空不通知

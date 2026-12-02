@@ -1,0 +1,549 @@
+"""Offline tests: real MaiBot SDK, fake Host RPC and no QQ requests."""
+
+import base64
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from aiohttp import web
+from maibot_sdk.config import generate_plugin_config_schema
+from maibot_sdk.context import PluginContext, PluginPaths
+
+from maibot_qzone.core.config import Settings
+from maibot_qzone.core.messages import COMMAND_RE, command_parts, feed_args
+from maibot_qzone.core.schedule import apply_schedule_offset, build_schedule_expression
+from maibot_qzone.plugin import PLUGIN_ID, create_plugin
+
+
+class Host:
+    def __init__(self):
+        self.actions = []
+        self.sent = []
+        self.calls = []
+        self.history = None
+        self.llm_prompts = []
+        self.recent_messages = {
+            "group": [
+                {"message_id": "m1", "timestamp": 1, "raw_message": [{"type": "text", "data": "群里聊了天气"}]}
+            ]
+        }
+        self.streams = [{"account_id": "10000", "stream_id": "group"}]
+        self.cookie = "uin=o10000; skey=dummy; p_skey=test"
+        self.manifest = json.loads(
+            (Path(__file__).resolve().parents[1] / "_manifest.json").read_text(
+                encoding="utf8"
+            )
+        )
+
+    async def rpc(self, method, plugin_id, payload, **kwargs):
+        assert method == "cap.call" and plugin_id == PLUGIN_ID
+        cap, args = payload["capability"], payload["args"]
+        assert cap in self.manifest["capabilities"], cap
+        self.calls.append(cap)
+        if cap == "send.text":
+            self.sent.append(args["text"])
+            return {"success": True}
+        if cap == "api.call":
+            assert args["api_name"].endswith("-adapter.adapter.napcat.action.call")
+            a, params = args["args"]["action_name"], args["args"]["params"]
+            self.actions.append((a, params))
+            data = {
+                "get_login_info": {"user_id": 10000, "nickname": "麦麦"},
+                "get_cookies": {"cookies": self.cookie},
+                "send_qzone_msg": {"tid": "new"},
+                "delete_qzone_msg": {},
+                "like_qzone": {},
+                "get_qzone_feeds": {
+                    "feeds": [{"uin": 22222, "tid": "a", "content": "春天"}]
+                },
+                "get_qzone_msg_list": {"msglist": [{"tid": "a", "content": "春天"}]},
+                "get_qzone_msg_detail": {
+                    "tid": params.get("tid"),
+                    "content": "春天",
+                    "comments": [
+                        {
+                            "uin": 33333,
+                            "name": "访客",
+                            "comment_id": "c",
+                            "time": 1,
+                            "content": "好看",
+                        },
+                        {
+                            "uin": 10000,
+                            "name": "麦麦",
+                            "comment_id": "c2",
+                            "time": 2,
+                            "content": "谢谢",
+                        },
+                    ]
+                    if params.get("tid") == "new"
+                    else [],
+                },
+                "comment_qzone": {"comment_id": "c3"},
+            }[a]
+            return {
+                "success": True,
+                "result": {"status": "ok", "retcode": 0, "data": data},
+            }
+        if cap == "personality.get_current":
+            return {"success": True, "result": {"personality": "温和"}}
+        if cap == "llm.get_available_models":
+            return {"success": True, "models": ["default", "writer"]}
+        if cap == "llm.generate":
+            self.llm_prompts.append(args.get("prompt"))
+            return {"success": True, "response": "阳光很好。"}
+        if cap == "message.get_by_id":
+            return {"success": True, "message": self.history}
+        if cap == "message.get_recent":
+            return {
+                "success": True,
+                "messages": self.recent_messages.get(args.get("chat_id"), []),
+            }
+        if cap == "chat.get_all_streams":
+            return {"success": True, "streams": self.streams}
+        raise AssertionError(cap)
+
+
+class PluginTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.host = Host()
+        self.plugin = create_plugin()
+        self.plugin._set_context(
+            PluginContext(
+                PLUGIN_ID,
+                self.host.rpc,
+                PluginPaths(Path(self.temp.name), Path(self.temp.name) / "tmp"),
+            )
+        )
+        self.cfg = self.plugin.build_default_config()
+        self.cfg["plugin"]["admins"] = ["12345"]
+        self.cfg["connection"]["backend"] = "onebot"
+        self.plugin.set_plugin_config(self.cfg)
+        await self.plugin.on_load()
+        self.addAsyncCleanup(self.plugin.on_unload)
+
+    async def cmd(
+        self,
+        text,
+        user="12345",
+        stream="group",
+        platform="qq",
+        account="10000",
+        segments=None,
+    ):
+        group = COMMAND_RE.fullmatch(text).groupdict()
+        m = {
+            "account_id": account,
+            "message_id": "55",
+            "session_id": stream,
+            "platform": platform,
+            "message_info": {"user_info": {"user_id": user}},
+            "raw_message": segments
+            if segments is not None
+            else [{"type": "text", "data": text}],
+        }
+        await self.plugin.capture_images(m, PLUGIN_ID, group)
+        m["raw_message"] = [
+            {k: v for k, v in seg.items() if k != "binary_data_base64"}
+            for seg in m["raw_message"]
+        ]
+        return await self.plugin.command(stream, user, platform, group, m)
+
+    async def reload(self):
+        self.plugin.set_plugin_config(self.cfg)
+        await self.plugin.on_config_update("self", self.cfg, "1.0.0")
+
+    async def test_denied_before_network(self):
+        for verb in ["发说说 测试", "写说说", "删说说 1", "查看访客"]:
+            await self.cmd(verb, user="33333")
+            self.assertIn("管理员", self.host.sent[-1])
+        self.assertFalse(self.host.actions)
+        self.assertEqual(
+            await self.cmd("/空间帮助", platform="telegram"), (False, None, False)
+        )
+        await self.cmd("/空间帮助")
+        self.assertIn("短编号", self.host.sent[-1])
+
+    async def test_account_mismatch(self):
+        await self.cmd("发说说 测试", account="99999")
+        self.assertIn("不一致", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+    async def test_publish_select_delete_scope(self):
+        await self.cmd("发说说 测试")
+        self.assertIn("已发布", self.host.sent[-1])
+        await self.cmd("删说说 1", stream="another")
+        self.assertIn("失效", self.host.sent[-1])
+        await self.cmd("删说说 1")
+        self.assertEqual(dict(self.host.actions)["delete_qzone_msg"], {"tid": "new"})
+        await self.cmd("删说说 1")
+        self.assertIn("失效", self.host.sent[-1])
+        await self.cmd("看说说")
+        await self.cmd("删说说 1")
+        self.assertIn("只能删除自己", self.host.sent[-1])
+
+    async def test_view_like_ai_comment_dedup(self):
+        await self.cmd("查看说说 @22222 1")
+        self.assertIn("短编号 1", self.host.sent[-1])
+        self.assertIn("春天", self.host.sent[-1])
+        await self.cmd("赞说说 @22222 1")
+        self.assertIn("已点赞", self.host.sent[-1])
+        await self.cmd("评说说 1")
+        self.assertIn("已评论并点赞", self.host.sent[-1])
+        self.assertIn("阳光很好", self.host.sent[-1])
+        await self.cmd("读说说 1")
+        self.assertEqual([k for k, _ in self.host.actions].count("comment_qzone"), 1)
+
+    async def test_write_and_reply_excludes_self(self):
+        await self.cmd("写说说 春天")
+        self.assertEqual(
+            dict(self.host.actions)["send_qzone_msg"]["content"], "阳光很好。"
+        )
+        await self.cmd("回复评论 1 -1")
+        self.assertIn("已回复 访客", self.host.sent[-1])
+        self.assertEqual(dict(self.host.actions)["comment_qzone"]["comment_id"], "c")
+
+    async def test_images_replied_and_inline(self):
+        img = {"type": "image", "binary_data_base64": base64.b64encode(b"img").decode()}
+        self.host.history = {"session_id": "group", "raw_message": [img]}
+        await self.cmd(
+            "发说说 合照[图片]",
+            segments=[
+                {"type": "reply", "data": {"target_message_id": "44"}},
+                {"type": "text", "data": "发说说 合照"},
+                img,
+            ],
+        )
+        self.assertEqual(
+            dict(self.host.actions)["send_qzone_msg"],
+            {"content": "合照", "images": ["base64://aW1n", "base64://aW1n"]},
+        )
+
+    async def test_bad_image_never_posts_text_only(self):
+        await self.cmd(
+            "发说说 文字[图片]",
+            segments=[
+                {"type": "text", "data": "发说说 文字"},
+                {"type": "image", "data": "filename"},
+            ],
+        )
+        self.assertIn("未发布", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+    async def test_jobs_and_hook(self):
+        self.assertEqual(self.plugin.jobs.tasks, [])
+        self.cfg["schedule"].update(
+            publish_enabled=True,
+            publish_repeat="daily",
+            publish_hour=12,
+            publish_minute=0,
+        )
+        self.cfg["comment"].update(
+            read_prob_permille=1000, watch_streams=["group"]
+        )
+        await self.reload()
+        tasks = self.plugin.jobs.tasks.copy()
+        self.assertEqual(len(tasks), 1)
+        msg = {
+            "account_id": "10000",
+            "platform": "qq",
+            "session_id": "group",
+            "message_info": {"user_info": {"user_id": "22222"}},
+        }
+        await self.plugin.observe(message=msg)
+        await self.plugin.auto_task
+        self.assertIn("comment_qzone", dict(self.host.actions))
+        await self.plugin.on_unload()
+        self.assertTrue(tasks[0].cancelled())
+
+    async def test_tool_opt_in_and_route(self):
+        self.assertIn(
+            "未启用",
+            (await self.plugin.view_tool(platform="qq", stream_id="group"))["content"],
+        )
+        self.cfg["ai"]["allow_view_tool"] = True
+        await self.reload()
+        self.assertIn(
+            "失败",
+            (await self.plugin.view_tool(platform="qq", stream_id="other"))["content"],
+        )
+        self.assertIn(
+            "春天",
+            (await self.plugin.view_tool(platform="qq", stream_id="group"))["content"],
+        )
+
+    async def test_web_backend_loopback_and_cookie_refresh(self):
+        self.cfg["connection"]["backend"] = "web"
+        await self.reload()
+        state = []
+
+        async def visit(request):
+            state.append((request.cookies.get("p_skey"), request.query["g_tk"]))
+            if len(state) == 1:
+                self.host.cookie = "uin=o10000; skey=dummy; p_skey=renewed"
+                return web.json_response({"code": -1}, status=401)
+            return web.json_response({"code": 0, "data": {"items": []}})
+
+        app = web.Application()
+        app.router.add_get("/visitor", visit)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        server = web.TCPSite(runner, "127.0.0.1", 0)
+        await server.start()
+        url = f"http://127.0.0.1:{runner.addresses[0][1]}/visitor"
+        with patch.object(self.plugin.service.backend, "VISITOR_URL", url):
+            await self.cmd("查看访客")
+            self.assertIn("暂无访客", self.host.sent[-1])
+        self.assertEqual([s[0] for s in state], ["test", "renewed"])
+        self.assertNotEqual(state[0][1], state[1][1])
+        sess = self.plugin.service.backend._session
+        await self.plugin.on_unload()
+        self.assertTrue(sess.closed)
+
+    async def test_web_publish_view_delete(self):
+        self.cfg["connection"]["backend"] = "web"
+        await self.reload()
+        calls = []
+
+        async def handle(request):
+            data = dict(await request.post())
+            calls.append((request.path, data))
+            item = {"uin": 10000, "tid": "web-id", "content": "晴天", "name": "麦麦"}
+            result = {
+                "/publish": {"tid": "web-id"},
+                "/list": {"msglist": [item]},
+                "/detail": item,
+                "/delete": {},
+            }[request.path]
+            return web.json_response({"code": 0, **result})
+
+        app = web.Application()
+        app.router.add_route("*", "/{path}", handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        server = web.TCPSite(runner, "127.0.0.1", 0)
+        await server.start()
+        root = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        with patch.multiple(
+            self.plugin.service.backend,
+            EMOTION_URL=root + "/publish",
+            LIST_URL=root + "/list",
+            DETAIL_URL=root + "/detail",
+            DELETE_URL=root + "/delete",
+        ):
+            await self.cmd("/发说说 晴天")
+            self.assertIn("已发布", self.host.sent[-1])
+            await self.cmd("看说说 @10000 1")
+            self.assertIn("晴天", self.host.sent[-1])
+            await self.cmd("删说说 1")
+            self.assertIn("已删除", self.host.sent[-1])
+        self.assertEqual(calls[0][1]["con"], "晴天")
+        self.assertEqual(calls[-1][1]["feedsKey"], "web-id")
+
+    async def test_real_card_renderer_without_remote_media(self):
+        from PIL import Image
+
+        from maibot_qzone.core.model import Post
+        from maibot_qzone.core.renderer import QzoneCardRenderer
+
+        renderer = QzoneCardRenderer(self.plugin.runtime)
+        path = await renderer.render_post(Post(text="晴天", extra_text="【短编号 1】"))
+        self.assertIsNotNone(path)
+        with Image.open(path) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertGreater(image.width, 100)
+
+    async def test_webui_and_expired_selection(self):
+        status = await self.plugin.webui_status()
+        self.assertIn("10000", status["account"])
+        self.assertEqual(status["adapter"], "SnowLuma 适配器")
+        self.assertEqual(status["backend"], "OneBot 空间扩展模式")
+        self.assertEqual(
+            (await self.plugin.webui_feed())["posts"][0]["content"], "春天"
+        )
+        with patch("maibot_qzone.core.post_selections.monotonic", return_value=1):
+            await self.cmd("发说说 一条")
+        with patch("maibot_qzone.core.post_selections.monotonic", return_value=902):
+            await self.cmd("删说说 1")
+            self.assertIn("失效", self.host.sent[-1])
+
+    async def test_all_stream_history_and_model_selector(self):
+        self.host.streams = [
+            {"account_id": "10000", "stream_id": "group"},
+            {"account_id": "10000", "stream_id": "private"},
+        ]
+        self.host.recent_messages = {
+            "group": [
+                {"message_id": "g1", "timestamp": 2, "raw_message": [{"type": "text", "data": "群聊素材"}]}
+            ],
+            "private": [
+                {"message_id": "p1", "timestamp": 1, "raw_message": [{"type": "text", "data": "私聊素材"}]}
+            ],
+        }
+        self.cfg["ai"].update(history_all_streams=True, history_count=2)
+        await self.reload()
+        await self.plugin.service.generate_and_publish()
+        material = self.host.llm_prompts[-1][-1]["content"]
+        self.assertIn("群聊素材", material)
+        self.assertIn("私聊素材", material)
+
+        schema = self.plugin.get_webui_config_schema()
+        model_field = schema["sections"]["ai"]["fields"]["model"]
+        self.assertEqual(model_field["ui_type"], "select")
+        self.assertEqual(
+            model_field["choices"], ["__host_default__", "default", "writer"]
+        )
+
+    def test_legacy_config_migration_and_new_schedule(self):
+        settings = Settings.model_validate(
+            {
+                "plugin": {"config_version": "1.0.2"},
+                "comment": {"read_prob": 0.35},
+                "schedule": {
+                    "publish_cron": "15 7 * * 1-5",
+                    "comment_cron": "0 12 * * 0",
+                },
+            }
+        )
+        self.assertEqual(settings.plugin.config_version, "1.0.5")
+        self.assertEqual(settings.comment.read_prob_permille, 350)
+        self.assertTrue(settings.schedule.publish_enabled)
+        self.assertEqual(settings.schedule.publish_repeat, "weekdays")
+        self.assertEqual((settings.schedule.publish_hour, settings.schedule.publish_minute), (7, 15))
+        self.assertTrue(settings.schedule.comment_enabled)
+        self.assertEqual(settings.schedule.comment_repeat, "sunday")
+        self.assertEqual(
+            build_schedule_expression(
+                enabled=True,
+                repeat="monday",
+                hour=20,
+                minute=5,
+            ),
+            "5 20 * * 1",
+        )
+
+        v103 = Settings.model_validate(
+            {
+                "plugin": {"config_version": "1.0.3"},
+                "schedule": {
+                    "publish_frequency": "daily",
+                    "publish_weekday": "1",
+                    "comment_frequency": "weekly",
+                    "comment_weekday": "2",
+                },
+            }
+        )
+        self.assertEqual(v103.plugin.config_version, "1.0.5")
+        self.assertEqual(v103.schedule.publish_repeat, "daily")
+        self.assertEqual(v103.schedule.comment_repeat, "tuesday")
+
+        v104 = Settings.model_validate(
+            {
+                "plugin": {"config_version": "1.0.4"},
+                "schedule": {
+                    "publish_repeat": "friday",
+                    "publish_frequency": "daily",
+                    "publish_weekday": "1",
+                },
+            }
+        )
+        self.assertEqual(v104.plugin.config_version, "1.0.5")
+        self.assertEqual(v104.schedule.publish_repeat, "friday")
+        self.assertEqual(v104.schedule.publish_offset_before, 0)
+        self.assertEqual(v104.schedule.publish_offset_after, 0)
+
+    def test_publish_schedule_offset(self):
+        due = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)
+        calls = []
+
+        def randint(low, high):
+            calls.append((low, high))
+            return -17
+
+        shifted = apply_schedule_offset(
+            due,
+            before_seconds=30,
+            after_seconds=60,
+            randint=randint,
+        )
+        self.assertEqual(calls, [(-30, 60)])
+        self.assertEqual(shifted, due - timedelta(seconds=17))
+        self.assertEqual(
+            apply_schedule_offset(due, before_seconds=0, after_seconds=0),
+            due,
+        )
+
+    def test_chinese_config_schema(self):
+        schema = generate_plugin_config_schema(type(self.plugin).config_model)
+        sections = schema["sections"]
+        self.assertEqual(sections["plugin"]["title"], "基础设置")
+        self.assertEqual(sections["connection"]["title"], "连接设置")
+        self.assertEqual(sections["display"]["title"], "显示设置")
+        self.assertEqual(sections["ai"]["title"], "AI 设置")
+        self.assertEqual(sections["comment"]["title"], "自动评论")
+        self.assertEqual(sections["schedule"]["title"], "定时任务")
+
+        connection = sections["connection"]["fields"]
+        self.assertEqual(connection["adapter"]["label"], "QQ 适配器")
+        self.assertEqual(connection["backend"]["label"], "空间接口后端")
+        self.assertEqual(
+            connection["adapter"]["i18n"]["zh-CN"]["choice:snowluma"],
+            "SnowLuma 适配器",
+        )
+        self.assertEqual(
+            sections["comment"]["fields"]["read_prob_permille"]["label"],
+            "随机评论概率（‰）",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_enabled"]["label"],
+            "启用定时发帖",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_repeat"]["label"],
+            "发帖日期",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_repeat"]["i18n"]["zh-CN"]["choice:daily"],
+            "每天",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_offset_before"]["label"],
+            "最多提前（秒）",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_offset_after"]["label"],
+            "最多延后（秒）",
+        )
+        self.assertTrue(sections["schedule"]["fields"]["publish_frequency"]["hidden"])
+        self.assertTrue(sections["schedule"]["fields"]["publish_weekday"]["hidden"])
+        self.assertTrue(sections["schedule"]["fields"]["publish_cron"]["hidden"])
+        for section in sections.values():
+            for field in section["fields"].values():
+                self.assertRegex(field["label"], r"[\u4e00-\u9fff]")
+
+    def test_range_and_structured_mention(self):
+        message = {
+            "account_id": "10000",
+            "raw_message": [
+                {"type": "at", "data": {"target_user_id": "10000"}},
+                {"type": "text", "data": " /看说说 "},
+                {"type": "at", "data": {"target_user_id": "22222"}},
+                {"type": "text", "data": " 2~4"},
+            ],
+        }
+        verb, args = command_parts({"verb": "看说说", "args": "@群友 2~4"}, message)
+        self.assertEqual((verb, feed_args(args, 1)), ("看说说", ("22222", 1, 3)))
+        for bad in ("0", "3~1", "1~200", "@某人 1", "-1", "201"):
+            with self.assertRaises(ValueError):
+                feed_args(bad, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "pages": [
+    {
+      "id": "overview",
+      "title": "QQ 空间连接",
+      "description": "检查当前实际使用的空间账号。首次连接时会向 QQ 适配器请求登录状态。",
+      "icon": "settings",
+      "queries": {
+        "status": {
+          "api": "webui_status",
+          "version": "1"
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 3,
+          "children": [
+            {
+              "type": "stat",
+              "label": "当前空间账号",
+              "value": {
+                "source": "status",
+                "field": "account"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "QQ 适配器",
+              "value": {
+                "source": "status",
+                "field": "adapter"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "空间后端",
+              "value": {
+                "source": "status",
+                "field": "backend"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "feed",
+      "title": "QQ 空间好友动态",
+      "icon": "list",
+      "description": "只读预览；发布、评论和删除请在 QQ 会话操作。",
+      "queries": {
+        "feed": {
+          "api": "webui_feed",
+          "version": "1"
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "value": {
+            "source": "feed",
+            "field": "status"
+          }
+        },
+        {
+          "type": "table",
+          "value": {
+            "source": "feed",
+            "field": "posts"
+          },
+          "columns": [
+            {
+              "field": "author",
+              "label": "作者"
+            },
+            {
+              "field": "content",
+              "label": "说说"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
