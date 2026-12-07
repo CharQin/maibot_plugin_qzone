@@ -60,7 +60,7 @@ class QzoneParser:
         if m := re.search(
             r"callback\s*\(\s*([^{]*(\{.*\})[^)]*)\s*\)",
             text,
-            re.I | re.S,
+            re.IGNORECASE | re.DOTALL,
         ):
             json_str = m.group(2)
         else:
@@ -192,186 +192,183 @@ class QzoneParser:
         return "\n".join(lines)
 
     @staticmethod
+    def _dedupe_urls(values) -> list[str]:
+        return list(dict.fromkeys(str(value) for value in values if value))
+
+    @staticmethod
     def parse_feeds(msglist: list[dict]) -> list[Post]:
-        """解析说说列表"""
-        try:
-            posts = []
-            for msg in msglist:
-                # 提取图片信息
+        """解析说说列表；单条异常数据不应导致整页结果丢失。"""
+        if not isinstance(msglist, list):
+            return []
+        posts: list[Post] = []
+        for msg in msglist:
+            if not isinstance(msg, dict):
+                continue
+            try:
                 image_urls = []
-                for img_data in msg.get("pic", []):
-                    for key in ("url2", "url3", "url1", "smallurl"):
-                        if raw := img_data.get(key):
-                            image_urls.append(raw)
-                            break
-                # 读取视频封面（按图片处理）
-                for video in msg.get("video") or []:
-                    video_image_url = video.get("url1") or video.get("pic_url")
-                    image_urls.append(video_image_url)
-                # 提取视频播放地址
+                pictures = msg.get("pic")
+                if isinstance(pictures, list):
+                    for image in pictures:
+                        if not isinstance(image, dict):
+                            continue
+                        for key in ("url2", "url3", "url1", "smallurl"):
+                            if url := image.get(key):
+                                image_urls.append(url)
+                                break
+
                 video_urls = []
-                for video in msg.get("video") or []:
-                    url = video.get("url3")
-                    if url:
-                        video_urls.append(url)
-                # 提取转发内容
-                rt_con = msg.get("rt_con", {}).get("content", "")
-                # 提取评论
-                comments = Comment.build_list(msg.get("commentlist") or [])
-                # 构造Post对象
+                videos = msg.get("video")
+                if isinstance(videos, list):
+                    for video in videos:
+                        if not isinstance(video, dict):
+                            continue
+                        video_cover = video.get("url1") or video.get("pic_url")
+                        if video_cover:
+                            image_urls.append(video_cover)
+                        if video_url := video.get("url3"):
+                            video_urls.append(video_url)
+
+                rt_raw = msg.get("rt_con")
+                rt_con = (
+                    str(rt_raw.get("content") or "")
+                    if isinstance(rt_raw, dict)
+                    else str(rt_raw or "")
+                )
+                try:
+                    comments = Comment.build_list(msg.get("commentlist") or [])
+                except (TypeError, ValueError):
+                    comments = []
                 post = Post(
                     tid=str(msg["tid"]) if msg.get("tid") else None,
-                    uin=msg.get("uin", 0),
-                    name=msg.get("name", ""),
+                    uin=int(msg.get("uin") or 0),
+                    name=str(msg.get("name") or ""),
                     avatar_url=msg.get("portrait"),
-                    text=msg.get("content", "").strip(),
-                    images=image_urls,
-                    videos=video_urls,
-                    create_time=msg.get("created_time", 0),
+                    text=str(msg.get("content") or "").strip(),
+                    images=QzoneParser._dedupe_urls(image_urls),
+                    videos=QzoneParser._dedupe_urls(video_urls),
+                    create_time=int(msg.get("created_time") or 0),
                     rt_con=rt_con,
                     comments=comments,
                     extra_text=msg.get("source_name"),
                 )
                 posts.append(post)
-
-            return posts
-
-        except Exception as e:
-            logger.error(f"解析说说列表失败: {e}")
-            return []
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning("跳过无法解析的说说：%s", type(exc).__name__)
+        return posts
 
     @staticmethod
     def parse_recent_feeds(data: dict) -> list[Post]:
-        """解析最近说说列表"""
-        feeds: list = data.get("data", {}).get("data", {})
-        if not data:
+        """解析最近说说列表；坏条目会被跳过而不是清空整页。"""
+        if not isinstance(data, dict):
             return []
-        try:
-            posts = []
-            for feed in feeds:
-                if not feed:
+        outer = data.get("data")
+        feeds = outer.get("data", []) if isinstance(outer, dict) else outer
+        if not isinstance(feeds, list):
+            return []
+
+        posts: list[Post] = []
+        for feed in feeds:
+            if not isinstance(feed, dict) or not feed:
+                continue
+            try:
+                if str(feed.get("appid", "")) != "311":
                     continue
-                # 过滤广告类内容（appid=311）
-                appid = str(feed.get("appid", ""))
-                if appid != "311":
-                    continue
-                uin = feed.get("uin", "")
-                tid = feed.get("key", "")
+                uin = str(feed.get("uin") or "")
+                tid = str(feed.get("key") or "")
                 if not uin or not tid:
-                    logger.error(f"无效的说说数据: target_qq={uin}, tid={tid}")
+                    logger.warning("跳过缺少 QQ 号或说说编号的好友动态")
                     continue
-                create_time = feed.get("abstime", "")
-                nickname = feed.get("nickname", "")
-                html_content = feed.get("html", "")
+                html_content = str(feed.get("html") or "")
                 if not html_content:
-                    logger.error(f"说说内容为空: UIN={uin}, TID={tid}")
+                    logger.warning("跳过没有 HTML 内容的好友动态")
                     continue
 
                 soup = bs4.BeautifulSoup(html_content, "html.parser")
-
-                # 提取文字内容
                 text_div = soup.find("div", class_="f-info")
                 text = text_div.get_text(strip=True) if text_div else ""
-                # 提取转发内容
+
                 rt_con = ""
                 txt_box = soup.select_one("div.txt-box")
                 if txt_box:
-                    # 获取除昵称外的纯文本内容
                     rt_con = txt_box.get_text(strip=True)
-                    # 分割掉昵称部分（从第一个冒号开始取内容）
                     if "：" in rt_con:
                         rt_con = rt_con.split("：", 1)[1].strip()
-                # 提取图片URL
+
                 image_urls = []
-                # 查找所有图片容器
                 if img_box := soup.find("div", class_="img-box"):
-                    for img in img_box.find_all("img"):  # type: ignore
-                        src = img.get("src")  # type: ignore
+                    for image in img_box.find_all("img"):
+                        src = image.get("src")
                         if src and not str(src).startswith(
                             "http://qzonestyle.gtimg.cn"
-                        ):  # 过滤表情图标
+                        ):
                             image_urls.append(src)
-                # TODO 临时视频处理办法（视频缩略图）
-                img_tag = soup.select_one("div.video-img img")
-                if img_tag and "src" in img_tag.attrs:
-                    image_urls.append(img_tag["src"])
-                # 获取视频url
+                image_tag = soup.select_one("div.video-img img")
+                if image_tag and image_tag.get("src"):
+                    image_urls.append(image_tag["src"])
+
                 videos = []
                 video_div = soup.select_one("div.img-box.f-video-wrap.play")
-                if video_div and "url3" in video_div.attrs:
+                if video_div and video_div.get("url3"):
                     videos.append(video_div["url3"])
-                # 获取评论内容
+
                 comments: list[Comment] = []
-                # 查找所有评论项（包括主评论和回复）
-                comment_items = soup.select("li.comments-item.bor3")
-                if comment_items:
-                    for item in comment_items:
-                        # 提取基本信息
-                        data_uin = str(item.get("data-uin", ""))
-                        comment_tid = str(item.get("data-tid", ""))
-                        nickname = str(item.get("data-nick", ""))
+                for item in soup.select("li.comments-item.bor3"):
+                    data_uin = str(item.get("data-uin", ""))
+                    comment_tid = str(item.get("data-tid", ""))
+                    nickname = str(item.get("data-nick", ""))
+                    content_div = item.select_one("div.comments-content")
+                    if content_div:
+                        for operation in content_div.select("div.comments-op"):
+                            operation.decompose()
+                        content = content_div.get_text(" ", strip=True).split(
+                            ":", 1
+                        )[-1]
+                    else:
+                        content = ""
+                    time_span = item.select_one("span.state")
+                    comment_time = (
+                        time_span.get_text(strip=True) if time_span else ""
+                    )
 
-                        # 查找评论内容
-                        content_div = item.select_one("div.comments-content")
-                        if content_div:
-                            # 移除操作按钮（回复/删除）
-                            for op in content_div.select("div.comments-op"):
-                                op.decompose()
-                            # 获取纯文本内容
-                            content = content_div.get_text(" ", strip=True).split(
-                                ":", 1
-                            )[-1]
-                        else:
-                            content = ""
-
-                        # 提取评论时间（直接使用相对时间字符串）
-                        comment_time_span = item.select_one("span.state")
-                        comment_time = (
-                            comment_time_span.get_text(strip=True)
-                            if comment_time_span
-                            else ""
+                    parent_tid = None
+                    parent_div = item.find_parent("div", class_="mod-comments-sub")
+                    if parent_div:
+                        parent_item = parent_div.find_parent(
+                            "li", class_="comments-item"
                         )
-
-                        # 检查是否是回复
-                        parent_tid = None
-                        parent_div = item.find_parent("div", class_="mod-comments-sub")
-                        if parent_div:
-                            parent_li = parent_div.find_parent(
-                                "li", class_="comments-item"
-                            )
-                            if parent_li:
-                                parent_tid = str(parent_li.get("data-tid"))  # type: ignore
-
-                        comments.append(
-                            Comment(
-                                uin=int(data_uin) if data_uin.isdigit() else 0,
-                                nickname=nickname,
-                                content=content,
-                                create_time=0,
-                                create_time_str=comment_time,
-                                tid=int(comment_tid) if comment_tid.isdigit() else None,
-                                parent_tid=int(parent_tid)
+                        if parent_item:
+                            parent_tid = str(parent_item.get("data-tid"))
+                    comments.append(
+                        Comment(
+                            uin=int(data_uin) if data_uin.isdigit() else 0,
+                            nickname=nickname,
+                            content=content,
+                            create_time=0,
+                            create_time_str=comment_time,
+                            tid=int(comment_tid) if comment_tid.isdigit() else None,
+                            parent_tid=(
+                                int(parent_tid)
                                 if parent_tid and parent_tid.isdigit()
-                                else None,
-                            )
+                                else None
+                            ),
                         )
-                # 构造Post对象
-                post = Post(
-                    tid=str(tid),
-                    uin=int(uin),
-                    name=str(nickname),
-                    avatar_url=feed.get("pic"),
-                    text=text,
-                    images=list(set(image_urls)),
-                    videos=videos,
-                    create_time=create_time,
-                    rt_con=rt_con,
-                    comments=comments,
-                )
-                posts.append(post)
+                    )
 
-            logger.info(f"成功解析 {len(posts)} 条最新说说")
-            return posts
-        except Exception as e:
-            logger.error(f"解析说说错误：{e}")
-            return []
+                posts.append(
+                    Post(
+                        tid=tid,
+                        uin=int(uin),
+                        name=str(feed.get("nickname") or ""),
+                        avatar_url=feed.get("pic"),
+                        text=text,
+                        images=QzoneParser._dedupe_urls(image_urls),
+                        videos=QzoneParser._dedupe_urls(videos),
+                        create_time=int(feed.get("abstime") or 0),
+                        rt_con=rt_con,
+                        comments=comments,
+                    )
+                )
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning("跳过无法解析的好友动态：%s", type(exc).__name__)
+        logger.info("成功解析 %s 条最新说说", len(posts))
+        return posts

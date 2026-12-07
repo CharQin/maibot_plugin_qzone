@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -14,6 +15,7 @@ from ..constants import (
     QZONE_INTERNAL_META_KEY,
     QZONE_MSG_PERMISSION_DENIED,
 )
+from ..response import normalize_code
 from .parser import QzoneParser
 from .session import QzoneSession
 
@@ -41,41 +43,95 @@ class QzoneHttpClient:
         headers: dict[str, str] | None = None,
         timeout: int | None = None,
         retry: int = 0,
+        transport_retry: int = 0,
     ) -> dict[str, Any]:
         ctx = await self.session.get_ctx()
-        async with self._session.request(
-            method,
-            url,
-            params=params,
-            data=data,
-            headers=headers or ctx.headers(),
-            allow_redirects=False,
-            cookies=ctx.cookies(),
-            timeout=aiohttp.ClientTimeout(total=timeout or self.cfg.connection.timeout),
-        ) as resp:
-            text = await resp.text()
+        request_headers = headers or ctx.headers()
+        request_timeout = aiohttp.ClientTimeout(
+            total=timeout or self.cfg.connection.timeout
+        )
+        try:
+            async with self._session.request(
+                method,
+                url,
+                params=params,
+                data=data,
+                headers=request_headers,
+                allow_redirects=False,
+                cookies=ctx.cookies(),
+                timeout=request_timeout,
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except TimeoutError:
+            if method.upper() == "GET" and transport_retry < 2:
+                await asyncio.sleep(0.6 * (transport_retry + 1))
+                return await self.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=headers,
+                    timeout=timeout,
+                    retry=retry,
+                    transport_retry=transport_retry + 1,
+                )
+            raise RuntimeError("QQ 空间请求超时，请稍后重试") from None
+        except aiohttp.ClientError:
+            if method.upper() == "GET" and transport_retry < 2:
+                await asyncio.sleep(0.6 * (transport_retry + 1))
+                return await self.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=headers,
+                    timeout=timeout,
+                    retry=retry,
+                    transport_retry=transport_retry + 1,
+                )
+            raise RuntimeError("QQ 空间网络连接失败，请检查服务器网络") from None
+
+        # GET 只做有限次重试；写操作不自动重发，避免评论或说说重复提交。
+        if status == 429 or status >= 500:
+            if method.upper() == "GET" and transport_retry < 2:
+                await asyncio.sleep(0.8 * (transport_retry + 1))
+                return await self.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers=headers,
+                    timeout=timeout,
+                    retry=retry,
+                    transport_retry=transport_retry + 1,
+                )
+            if status == 429:
+                raise RuntimeError("QQ 空间请求过于频繁，请稍后再试")
+            raise RuntimeError("QQ 空间服务暂时不可用，请稍后再试")
 
         parsed = QzoneParser.parse_response(text)
         meta = parsed.get(QZONE_INTERNAL_META_KEY)
         if not isinstance(meta, dict):
             meta = {}
             parsed[QZONE_INTERNAL_META_KEY] = meta
-        meta[QZONE_INTERNAL_HTTP_STATUS_KEY] = resp.status
+        meta[QZONE_INTERNAL_HTTP_STATUS_KEY] = status
 
-        # 仅在明确登录失效时触发重登
-        # 注意：不同 CGI 的 data 字段类型不一致（点赞接口返回字符串，
-        # 图片相关接口返回 dict），这里必须先判断类型再取 ret。
+        # 仅在明确登录失效时触发重登。
+        # 不同 CGI 的 data 字段类型不一致，必须先判断类型再读取 ret。
         resp_data = parsed.get("data")
+        ret_code = (
+            normalize_code(resp_data.get("ret"))
+            if isinstance(resp_data, dict)
+            else None
+        )
         if (
-            resp.status == HTTP_STATUS_UNAUTHORIZED
-            or parsed.get("code") == QZONE_CODE_LOGIN_EXPIRED
-            or (
-                isinstance(resp_data, dict)
-                and resp_data.get("ret") == QZONE_CODE_IMAGE_EXPIRED
-            )
+            status == HTTP_STATUS_UNAUTHORIZED
+            or normalize_code(parsed.get("code")) == QZONE_CODE_LOGIN_EXPIRED
+            or ret_code == QZONE_CODE_IMAGE_EXPIRED
         ):
             if retry >= 2:
-                raise RuntimeError("登录失效，重试失败")
+                raise RuntimeError("登录状态失效，自动重登失败")
 
             logger.warning("登录失效，重新登录中")
             refreshed = await self.session.login()
@@ -85,9 +141,9 @@ class QzoneHttpClient:
                 data = {
                     **data,
                     **{
-                        k: getattr(refreshed, k)
-                        for k in ("skey", "p_skey")
-                        if k in data
+                        key: getattr(refreshed, key)
+                        for key in ("skey", "p_skey")
+                        if key in data
                     },
                 }
             if params and "g_tk" in params:
@@ -100,13 +156,14 @@ class QzoneHttpClient:
                 headers=headers,
                 timeout=timeout,
                 retry=retry + 1,
+                transport_retry=transport_retry,
             )
 
-        if resp.status == HTTP_STATUS_FORBIDDEN and parsed.get("code") in (
+        if status == HTTP_STATUS_FORBIDDEN and normalize_code(parsed.get("code")) in (
             QZONE_CODE_UNKNOWN,
             None,
         ):
-            parsed["code"] = resp.status
+            parsed["code"] = status
             parsed["message"] = QZONE_MSG_PERMISSION_DENIED
 
         return parsed

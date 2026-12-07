@@ -15,8 +15,9 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
-ReviewKind = Literal["publish", "comment"]
+ReviewKind = Literal["publish", "comment", "reply"]
 ReviewStatus = Literal["pending", "approved", "rejected", "withdrawn"]
+MAX_STORED_ITEMS = 1000
 
 
 @dataclass(slots=True)
@@ -32,6 +33,7 @@ class ReviewItem:
     created_at: int
     topic: str = ""
     post: dict | None = None
+    target_comment: dict | None = None
     images: list[str] = field(default_factory=list)
     image_count: int = 0
     status: ReviewStatus = "pending"
@@ -43,7 +45,7 @@ class ReviewItem:
     def from_dict(cls, data: dict) -> ReviewItem:
         kind = str(data.get("kind") or "")
         status = str(data.get("status") or "pending")
-        if kind not in {"publish", "comment"}:
+        if kind not in {"publish", "comment", "reply"}:
             raise ValueError("未知稿件类型")
         if status not in {"pending", "approved", "rejected", "withdrawn"}:
             raise ValueError("未知稿件状态")
@@ -57,6 +59,11 @@ class ReviewItem:
             created_at=int(data.get("created_at") or 0),
             topic=str(data.get("topic") or ""),
             post=data.get("post") if isinstance(data.get("post"), dict) else None,
+            target_comment=(
+                data.get("target_comment")
+                if isinstance(data.get("target_comment"), dict)
+                else None
+            ),
             images=[str(name) for name in data.get("images") or []],
             image_count=int(data.get("image_count") or 0),
             status=status,  # type: ignore[arg-type]
@@ -133,6 +140,7 @@ class ReviewStore:
         content: str,
         topic: str = "",
         post: dict | None = None,
+        target_comment: dict | None = None,
         images: Sequence[bytes] = (),
     ) -> ReviewItem:
         names = []
@@ -151,11 +159,13 @@ class ReviewStore:
                 created_at=int(time()),
                 topic=str(topic),
                 post=post,
+                target_comment=target_comment,
                 images=names,
                 image_count=len(names),
             )
             self._items[item.id] = item
             self._next_id += 1
+            self._trim_processed_items_sync()
             self._save_sync()
             return item
         except Exception:
@@ -165,6 +175,20 @@ class ReviewStore:
                 except OSError:
                     pass
             raise
+
+    def _trim_processed_items_sync(self) -> None:
+        """已完成记录最多保留 1000 条，待审核稿件永不自动删除。"""
+        if len(self._items) <= MAX_STORED_ITEMS:
+            return
+        completed = sorted(
+            (item for item in self._items.values() if item.status != "pending"),
+            key=lambda item: item.id,
+        )
+        for item in completed:
+            if len(self._items) <= MAX_STORED_ITEMS:
+                break
+            self._cleanup_images_sync(item)
+            self._items.pop(item.id, None)
 
     async def add(
         self,
@@ -176,6 +200,7 @@ class ReviewStore:
         content: str,
         topic: str = "",
         post: dict | None = None,
+        target_comment: dict | None = None,
         images: Sequence[bytes] = (),
     ) -> ReviewItem:
         return await asyncio.to_thread(
@@ -187,6 +212,7 @@ class ReviewStore:
             content=content,
             topic=topic,
             post=post,
+            target_comment=target_comment,
             images=images,
         )
 
@@ -220,6 +246,28 @@ class ReviewStore:
             )
         return item
 
+    def find_pending_target(
+        self,
+        *,
+        kind: ReviewKind,
+        requester_id: str,
+        post_reference: str,
+        comment_tid: str | None = None,
+    ) -> ReviewItem | None:
+        """查找同一提交者对同一目标的待审稿件，避免重复生成和重复评论。"""
+        for item in self.list_pending():
+            if item.kind != kind or item.requester_id != str(requester_id):
+                continue
+            if kind == "reply":
+                target = item.target_comment or {}
+                if str(target.get("tid") or "") != str(comment_tid or ""):
+                    continue
+            post = item.post or {}
+            reference = f"{post.get('uin') or ''}:{post.get('tid') or ''}"
+            if reference == post_reference:
+                return item
+        return None
+
     def list_pending(self) -> list[ReviewItem]:
         return sorted(
             (item for item in self._items.values() if item.status == "pending"),
@@ -233,7 +281,10 @@ class ReviewStore:
             path = (self.image_dir / name).resolve()
             if path.parent != root:
                 raise ValueError("审核图片路径无效")
-            result.append(path.read_bytes())
+            try:
+                result.append(path.read_bytes())
+            except OSError as exc:
+                raise ValueError("审核图片已丢失，请拒绝该稿件后重新提交") from exc
         return result
 
     async def read_images(self, item: ReviewItem) -> list[bytes]:

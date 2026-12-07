@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 
 from .config import HOST_DEFAULT_MODEL
+from .errors import safe_error_text
 
 
 class LLMAction:
@@ -23,12 +24,25 @@ class LLMAction:
             {"role": "user", "content": material[:9000] or "写一条此刻的生活感想。"},
         ]
         model = "" if self.ai.model == HOST_DEFAULT_MODEL else self.ai.model
-        result = await self.ctx.llm.generate(prompt, model=model)
-        if not result.get("success") or not (
-            text := str(result.get("response") or "").strip()
-        ):
-            raise RuntimeError("麦麦未生成文本，请检查插件模型配置；没有发布或评论")
-        return text
+        last_error = "宿主未返回可用文本"
+        for attempt in range(2):
+            try:
+                result = await self.ctx.llm.generate(prompt, model=model)
+                if isinstance(result, dict) and result.get("success"):
+                    text = str(result.get("response") or "").strip()
+                    if text:
+                        return text
+                    last_error = "宿主返回了空文本"
+                else:
+                    last_error = "宿主模型调用失败"
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                last_error = safe_error_text(exc)
+            if attempt == 0:
+                self.ctx.logger.warning("AI 生成失败，正在重试：%s", last_error)
+                await asyncio.sleep(0.8)
+        raise RuntimeError(
+            f"麦麦未生成文本（{last_error}），请检查插件模型配置；没有发布或评论"
+        )
 
     @staticmethod
     def _message_text(message):
@@ -104,7 +118,7 @@ class LLMAction:
         async def fetch(stream_id):
             try:
                 messages = await self.ctx.message.get_recent(stream_id, limit=count)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
                 self.ctx.logger.warning(
                     "读取聊天流 %s 失败：%s", stream_id, type(exc).__name__
                 )

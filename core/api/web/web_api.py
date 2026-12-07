@@ -221,7 +221,10 @@ class QzoneAPI(QzoneHttpClient, QzoneBackend):
                 resp = await self._upload_image(img)
                 if not resp.ok:
                     raise RuntimeError(f"上传图片失败: {resp.message}")
-                picbo, richval = QzoneParser.parse_upload_result(resp.data)
+                try:
+                    picbo, richval = QzoneParser.parse_upload_result(resp.data)
+                except (KeyError, IndexError, TypeError, ValueError) as exc:
+                    raise RuntimeError("图片上传返回格式异常，未发布说说") from exc
                 pic_bos.append(picbo)
                 richvals.append(richval)
             data.update(

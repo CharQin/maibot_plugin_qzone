@@ -4,6 +4,8 @@ config.toml
 # Python caches and local virtual environments
 __pycache__/
 *.py[cod]
+.coverage
+htmlcov/
 .pytest_cache/
 .ruff_cache/
 .venv/

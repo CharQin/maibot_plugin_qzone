@@ -230,10 +230,11 @@ class QzoneService:
             if liked:
                 try:
                     await self.like_post(post)
-                except Exception as exc:
-                    raise RuntimeError(
-                        "评论已发送，但附带点赞失败；无需重复评论"
-                    ) from exc
+                except Exception as exc:  # noqa: BLE001 - comment already succeeded
+                    logger.warning(
+                        "评论已发送，但附带点赞失败：%s", type(exc).__name__
+                    )
+                    liked = False
             return comment, liked
         finally:
             self._commenting.remove(key)

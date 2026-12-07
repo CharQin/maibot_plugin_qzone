@@ -14,7 +14,7 @@ class AdapterClient:
             response = await self.api.call(
                 endpoint, version="1", action_name=action, params=params
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - host adapter boundary
             raise RuntimeError(
                 f"无法调用 {self.adapter} 的 {action}，请检查适配器和 API 授权"
             ) from None
@@ -31,5 +31,5 @@ class AdapterClient:
         if data is None:
             return {}
         if not isinstance(data, dict):
-            raise RuntimeError(f"OneBot 动作 {action} 返回格式异常")
+            raise RuntimeError(f"OneBot 动作 {action} 返回格式异常")  # noqa: TRY004
         return data

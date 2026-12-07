@@ -67,7 +67,7 @@ class Comment(BaseModel):
     @staticmethod
     def from_raw(
         raw: dict, parent_tid: int | str | None = None, parent_uin: int | None = None
-    ) -> "Comment":  # noqa: UP037
+    ) -> "Comment":
         """单条 dict → Comment（内部使用）"""
         return Comment(
             uin=int(raw.get("uin") or 0),
@@ -83,7 +83,7 @@ class Comment(BaseModel):
         )
 
     @staticmethod
-    def build_list(comment_list: list[dict]) -> list["Comment"]:  # noqa: UP037
+    def build_list(comment_list: list[dict]) -> list["Comment"]:
         """把 emotion_cgi_msgdetail_v6 里的 commentlist 整段 flatten 成 List[Comment]"""
         res: list["Comment"] = []  # noqa: UP037
         for main in comment_list:

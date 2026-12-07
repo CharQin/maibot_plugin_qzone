@@ -34,7 +34,7 @@ class PostSelections:
         if len(self._batches) > _MAX_BATCHES:
             self._batches.popitem(last=False)
 
-    def resolve(self, scope: SelectionScope, selection: int | float | str) -> Post:
+    def resolve(self, scope: SelectionScope, selection: float | str) -> Post:
         """Resolve a one-based number to a stable post reference.
 
         Args:

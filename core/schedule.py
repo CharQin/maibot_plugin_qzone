@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
+from .errors import safe_error_text
 
 WEEKDAY_NUMBERS = {
     "monday": "1",
@@ -87,8 +88,8 @@ class ScheduleRunner:
                 await asyncio.sleep(max(0, target.timestamp() - now.timestamp()))
                 try:
                     await callback()
-                except Exception as exc:
-                    self.logger.warning("%s失败：%s", name, type(exc).__name__)
+                except Exception as exc:  # noqa: BLE001 - task boundary
+                    self.logger.warning("%s失败：%s", name, safe_error_text(exc))
 
                 # 以本次计划时间或实际结束时间中较晚者为基准，避免提前执行后
                 # 在同一个计划点再触发一次；耗时过长时则跳过已经错过的周期。

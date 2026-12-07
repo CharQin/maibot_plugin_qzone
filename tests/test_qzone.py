@@ -3,21 +3,23 @@
 import base64
 import json
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
-
-from pydantic import ValidationError
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
-from maibot_sdk.config import generate_plugin_config_schema
-from maibot_sdk.context import PluginContext, PluginPaths
-
+from maibot_qzone.core.api.response import ApiResponse
+from maibot_qzone.core.api.web.parser import QzoneParser
 from maibot_qzone.core.config import Settings
+from maibot_qzone.core.errors import safe_error_text
 from maibot_qzone.core.messages import COMMAND_RE, command_parts, feed_args
+from maibot_qzone.core.model import Comment, Post
 from maibot_qzone.core.schedule import apply_schedule_offset, build_schedule_expression
 from maibot_qzone.plugin import PLUGIN_ID, create_plugin
+from maibot_sdk.config import generate_plugin_config_schema
+from maibot_sdk.context import PluginContext, PluginPaths
+from pydantic import ValidationError
 
 
 class Host:
@@ -27,6 +29,7 @@ class Host:
         self.sent_images = []
         self.calls = []
         self.history = None
+        self.llm_failures_remaining = 0
         self.llm_prompts = []
         self.recent_messages = {
             "group": [
@@ -100,6 +103,9 @@ class Host:
             return {"success": True, "models": ["default", "writer"]}
         if cap == "llm.generate":
             self.llm_prompts.append(args.get("prompt"))
+            if self.llm_failures_remaining > 0:
+                self.llm_failures_remaining -= 1
+                return {"success": False}
             return {"success": True, "response": "阳光很好。"}
         if cap == "message.get_by_id":
             return {"success": True, "message": self.history}
@@ -226,7 +232,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             dict(self.host.actions)["send_qzone_msg"]["content"], "阳光很好。"
         )
         await self.cmd("回复评论 1 -1")
-        self.assertIn("已回复 访客", self.host.sent[-1])
+        self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertNotIn("comment_qzone", dict(self.host.actions))
+        await self.cmd("过稿 2")
+        self.assertIn("回复 访客", self.host.sent[-1])
         self.assertEqual(dict(self.host.actions)["comment_qzone"]["comment_id"], "c")
 
     async def test_non_admin_submissions_reject_and_withdraw(self):
@@ -246,6 +255,62 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.cmd("撤稿 2", user="33333")
         self.assertIn("已撤回稿件#2", self.host.sent[-1])
         self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+    async def test_ai_generation_retries_transient_failure(self):
+        self.host.llm_failures_remaining = 1
+        await self.cmd("写说说 春天", user="33333")
+        self.assertEqual(len(self.host.llm_prompts), 2)
+        self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+    async def test_auto_comment_isolates_failures_and_keeps_going(self):
+        self.cfg["schedule"]["notify_stream"] = "group"
+        await self.reload()
+        posts = [
+            Post(uin=22222, tid="a", name="甲", text="第一条"),
+            Post(uin=33333, tid="b", name="乙", text="第二条"),
+        ]
+        comment = Comment(
+            uin=10000,
+            nickname="麦麦",
+            content="阳光很好。",
+            create_time=1,
+        )
+        query = AsyncMock(return_value=posts)
+        comment_post = AsyncMock(
+            side_effect=[RuntimeError("生成评论失败"), (comment, False)]
+        )
+        with (
+            patch.object(self.plugin.service, "query_feeds", new=query),
+            patch.object(self.plugin.service, "comment_post", new=comment_post),
+        ):
+            commented, failures = await self.plugin._auto_comment()
+        self.assertEqual(commented, 1)
+        self.assertEqual(failures, ["甲：生成评论失败"])
+        self.assertEqual(query.await_args.kwargs["lookahead"], 4)
+        self.assertIn("已自动评论 乙 的说说", self.host.sent)
+
+    async def test_scheduled_publish_failure_is_reported(self):
+        self.cfg["schedule"]["notify_stream"] = "group"
+        await self.reload()
+        failure = RuntimeError("模型暂时不可用")
+        with patch.object(
+            self.plugin.service,
+            "generate_and_publish",
+            new=AsyncMock(side_effect=failure),
+        ):
+            await self.plugin._scheduled_publish()
+        self.assertIn("定时说说发布失败：模型暂时不可用", self.host.sent)
+
+    async def test_duplicate_pending_comment_is_not_queued_twice(self):
+        await self.cmd("查看说说 @22222 1", user="33333")
+        await self.cmd("读说说 1", user="33333")
+        prompts_before = len(self.host.llm_prompts)
+        await self.cmd("读说说 1", user="33333")
+        self.assertIn("已有待审核评论", self.host.sent[-1])
+        self.assertEqual(len(self.host.llm_prompts), prompts_before)
+        await self.cmd("审核列表")
+        self.assertIn("待审核稿件 1 条", self.host.sent[-1])
 
     async def test_review_queue_survives_reload(self):
         await self.cmd("写说说 持久化", user="33333")
@@ -291,6 +356,22 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             dict(self.host.actions)["send_qzone_msg"]["images"],
             ["base64://cXVldWVkLWltZw=="],
         )
+
+    async def test_missing_review_image_never_posts_text_only(self):
+        img = {
+            "type": "image",
+            "binary_data_base64": base64.b64encode(b"lost").decode(),
+        }
+        await self.cmd(
+            "写说说 带图",
+            user="33333",
+            segments=[{"type": "text", "data": "写说说 带图"}, img],
+        )
+        item = self.plugin.reviews.list_pending()[0]
+        (self.plugin.reviews.image_dir / item.images[0]).unlink()
+        await self.cmd("过稿 1")
+        self.assertIn("审核图片已丢失", self.host.sent[-1])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
 
     async def test_images_replied_and_inline(self):
         img = {"type": "image", "binary_data_base64": base64.b64encode(b"img").decode()}
@@ -390,6 +471,60 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_unload()
         self.assertTrue(sess.closed)
 
+    async def test_web_get_retries_but_write_does_not(self):
+        self.cfg["connection"]["backend"] = "web"
+        await self.reload()
+        visitor_calls = 0
+        like_calls = 0
+
+        async def handle(request):
+            nonlocal visitor_calls, like_calls
+            if request.path == "/visitor":
+                visitor_calls += 1
+                if visitor_calls == 1:
+                    return web.Response(status=502, text="bad gateway")
+                return web.json_response({"code": 0, "data": {"items": []}})
+            if request.path == "/list":
+                return web.json_response(
+                    {
+                        "code": 0,
+                        "msglist": [
+                            {
+                                "uin": 22222,
+                                "tid": "a",
+                                "content": "春天",
+                                "create_time": 1,
+                            }
+                        ],
+                    }
+                )
+            if request.path == "/like":
+                like_calls += 1
+                return web.Response(status=502, text="bad gateway")
+            raise AssertionError(request.path)
+
+        app = web.Application()
+        app.router.add_route("*", "/{path}", handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        server = web.TCPSite(runner, "127.0.0.1", 0)
+        await server.start()
+        root = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        with patch.multiple(
+            self.plugin.service.backend,
+            VISITOR_URL=root + "/visitor",
+            LIST_URL=root + "/list",
+            DOLIKE_URL=root + "/like",
+        ):
+            await self.cmd("查看访客")
+            self.assertIn("暂无访客", self.host.sent[-1])
+            self.assertEqual(visitor_calls, 2)
+
+            await self.cmd("赞说说 @22222 1")
+            self.assertIn("服务暂时不可用", self.host.sent[-1])
+            self.assertEqual(like_calls, 1)
+
     async def test_web_publish_view_delete(self):
         self.cfg["connection"]["backend"] = "web"
         await self.reload()
@@ -432,10 +567,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1][1]["feedsKey"], "web-id")
 
     async def test_real_card_renderer_without_remote_media(self):
-        from PIL import Image
-
         from maibot_qzone.core.model import Post
         from maibot_qzone.core.renderer import QzoneCardRenderer
+        from PIL import Image
 
         renderer = QzoneCardRenderer(self.plugin.runtime)
         path = await renderer.render_post(Post(text="晴天", extra_text="【短编号 1】"))
@@ -485,6 +619,76 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             model_field["choices"], ["__host_default__", "default", "writer"]
         )
 
+    def test_parser_skips_bad_items_without_losing_page(self):
+        parsed = QzoneParser.parse_feeds(
+            [
+                {"uin": "bad", "tid": "broken", "content": "坏数据"},
+                {
+                    "uin": "22222",
+                    "tid": "a",
+                    "content": "春天",
+                    "created_time": 1,
+                    "pic": [{"url2": "https://img.example/a.jpg"}],
+                    "video": [{"url1": None, "url3": ""}],
+                    "rt_con": "转发正文",
+                    "commentlist": [],
+                },
+            ]
+        )
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].text, "春天")
+        self.assertEqual(parsed[0].images, ["https://img.example/a.jpg"])
+        self.assertEqual(parsed[0].rt_con, "转发正文")
+
+        recent = QzoneParser.parse_recent_feeds(
+            {
+                "data": {
+                    "data": [
+                        {
+                            "appid": 311,
+                            "uin": 22222,
+                            "key": "a",
+                            "nickname": "甲",
+                            "abstime": 1,
+                            "html": "<div class='f-info'>春天</div>",
+                        },
+                        {
+                            "appid": 311,
+                            "uin": "bad",
+                            "key": "broken",
+                            "abstime": 1,
+                            "html": "<div class='f-info'>坏数据</div>",
+                        },
+                    ]
+                }
+            }
+        )
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0].tid, "a")
+
+    def test_api_response_handles_string_codes_and_scalar_data(self):
+        success = ApiResponse.from_raw({"code": "0", "data": "ok"}, data_key="data")
+        self.assertTrue(success.ok)
+        self.assertEqual(success.code, 0)
+        self.assertEqual(success.data, {"value": "ok"})
+
+        failure = ApiResponse.from_raw(
+            {"code": "-1", "data": "failed", "msg": "权限不足"}
+        )
+        self.assertFalse(failure.ok)
+        self.assertEqual(failure.code, -1)
+        self.assertEqual(failure.message, "权限不足")
+
+    def test_safe_error_text_hides_unknown_exceptions(self):
+        self.assertEqual(safe_error_text(RuntimeError("登录失效")), "登录失效")
+        self.assertEqual(safe_error_text(OSError("C:/secret/path")), "OSError")
+
+    def test_http_dependencies_are_vendored(self):
+        root = Path(__file__).resolve().parents[1]
+        for package in ("httpx", "httpcore", "h11", "certifi", "anyio", "idna"):
+            self.assertTrue((root / "_vendor" / package).exists(), package)
+        self.assertIn("httpx", (root / "requirements.txt").read_text(encoding="utf8"))
+
     def test_history_count_accepts_400(self):
         settings = Settings.model_validate({"ai": {"history_count": 400}})
         self.assertEqual(settings.ai.history_count, 400)
@@ -502,7 +706,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(settings.plugin.config_version, "1.0.6")
+        self.assertEqual(settings.plugin.config_version, "1.0.7")
         self.assertEqual(settings.comment.read_prob_permille, 350)
         self.assertTrue(settings.schedule.publish_enabled)
         self.assertEqual(settings.schedule.publish_repeat, "weekdays")
@@ -519,6 +723,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             "5 20 * * 1",
         )
 
+        v106 = Settings.model_validate(
+            {"plugin": {"config_version": "1.0.6"}}
+        )
+        self.assertEqual(v106.plugin.config_version, "1.0.7")
+
         v103 = Settings.model_validate(
             {
                 "plugin": {"config_version": "1.0.3"},
@@ -530,7 +739,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v103.plugin.config_version, "1.0.6")
+        self.assertEqual(v103.plugin.config_version, "1.0.7")
         self.assertEqual(v103.schedule.publish_repeat, "daily")
         self.assertEqual(v103.schedule.comment_repeat, "tuesday")
 
@@ -544,13 +753,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v104.plugin.config_version, "1.0.6")
+        self.assertEqual(v104.plugin.config_version, "1.0.7")
         self.assertEqual(v104.schedule.publish_repeat, "friday")
         self.assertEqual(v104.schedule.publish_offset_before, 0)
         self.assertEqual(v104.schedule.publish_offset_after, 0)
 
     def test_publish_schedule_offset(self):
-        due = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)
+        due = datetime(2026, 12, 2, 20, 0, tzinfo=UTC)
         calls = []
 
         def randint(low, high):
@@ -619,6 +828,72 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         for section in sections.values():
             for field in section["fields"].values():
                 self.assertRegex(field["label"], r"[\u4e00-\u9fff]")
+
+    async def test_comment_survives_like_failure_without_false_retry(self):
+        post = Post(uin=22222, tid="a", name="甲", text="春天")
+        with patch.object(
+            self.plugin.service,
+            "like_post",
+            new=AsyncMock(side_effect=RuntimeError("点赞接口失败")),
+        ):
+            result = await self.plugin.service.comment_post(
+                post, content="好看", once=True
+            )
+        self.assertIsNotNone(result)
+        self.assertFalse(result[1])
+        self.assertEqual(
+            [name for name, _ in self.host.actions].count("comment_qzone"), 1
+        )
+
+    async def test_onebot_pagination_skips_malformed_and_duplicate_items(self):
+        backend = self.plugin.service.backend
+        with patch.object(
+            backend,
+            "_call",
+            new=AsyncMock(
+                side_effect=[
+                    {
+                        "msglist": [
+                            {"tid": None, "content": "坏条目"},
+                            {"tid": "a", "content": "第一条", "time": 1},
+                        ],
+                        "total": "3",
+                    },
+                    {
+                        "msglist": [{"tid": "b", "content": "第二条", "time": 2}],
+                        "total": "3",
+                    },
+                ]
+            ),
+        ):
+            posts = await backend.list_posts("22222", 0, 2)
+        self.assertEqual([post.tid for post in posts], ["a", "b"])
+
+        with patch.object(
+            backend,
+            "_call",
+            new=AsyncMock(
+                side_effect=[
+                    {
+                        "feeds": [
+                            {"uin": 22222, "tid": "a", "content": "第一条"},
+                            {"uin": 22222, "tid": "a", "content": "重复"},
+                            {"uin": "bad", "tid": "broken"},
+                        ],
+                        "has_more": True,
+                        "next_cursor": "next",
+                    },
+                    {
+                        "feeds": [
+                            {"uin": 33333, "tid": "b", "content": "第二条"}
+                        ],
+                        "has_more": False,
+                    },
+                ]
+            ),
+        ):
+            recent = await backend.list_recent_posts(0, 2)
+        self.assertEqual([post.tid for post in recent], ["a", "b"])
 
     def test_range_and_structured_mention(self):
         message = {

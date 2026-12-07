@@ -69,7 +69,7 @@ class QzoneSession:
         try:
             info = await self.cfg.client.call_action("get_login_info")
             return info.get("nickname") or uin
-        except Exception:
+        except Exception:  # noqa: BLE001 - host adapter boundary
             return uin
 
     async def invalidate(self) -> None:

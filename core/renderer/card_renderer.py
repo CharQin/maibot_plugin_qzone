@@ -2,9 +2,9 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache, wraps
+from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
@@ -35,7 +35,7 @@ def suppress_exception(
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | None:
         try:
             return func(*args, **kwargs)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - renderer fallback boundary
             logger.debug(f"函数 {func.__name__} 执行失败: {e}")
             return None
 
@@ -51,7 +51,7 @@ def suppress_exception_async(
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | None:
         try:
             return await func(*args, **kwargs)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - renderer fallback boundary
             logger.debug(f"函数 {func.__name__} 执行失败: {e}")
             return None
 
@@ -65,18 +65,22 @@ class FontInfo:
     font: ImageFont.FreeTypeFont
     line_height: int
     cjk_width: int
+    _char_widths: dict[str, int] = field(
+        default_factory=dict, compare=False, hash=False, repr=False
+    )
 
     def __hash__(self) -> int:
-        """实现哈希方法以支持 @lru_cache"""
         return hash((id(self.font), self.line_height, self.cjk_width))
 
-    @lru_cache(maxsize=400)
     def get_char_width(self, char: str) -> int:
-        """获取字符宽度，使用缓存优化"""
-        # bbox = self.font.getbbox(char)
-        # width = int(bbox[2] - bbox[0])
-        # return width
-        return int(self.font.getlength(char))
+        """获取字符宽度；缓存跟随字体实例释放，避免跨实例累积。"""
+        if char in self._char_widths:
+            return self._char_widths[char]
+        width = int(self.font.getlength(char))
+        if len(self._char_widths) >= 400:
+            self._char_widths.clear()
+        self._char_widths[char] = width
+        return width
 
     def get_char_width_fast(self, char: str) -> int:
         """快速获取单个字符宽度"""
@@ -401,10 +405,7 @@ class CardRenderer:
                 await fp.write(buf.getvalue())
             return cache
         except Exception:
-            logger.error(
-                f"Failed to render card for result={result}",
-                exc_info=True,
-            )
+            logger.exception("渲染空间卡片失败")
             return None
 
     @suppress_exception

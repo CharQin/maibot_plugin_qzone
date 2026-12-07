@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "local.maibot-qzone",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "name": "QQ 空间",
-  "description": "基于饰乐的 astrbot_plugin_qzone 原作适配到 MaiBot：查看好友动态、发送图文说说、点赞、AI 评论和直观定时发布，配置项完整汉化。",
+  "description": "基于饰乐的 astrbot_plugin_qzone 原作适配到 MaiBot：查看好友动态、发送图文说说、点赞、AI 评论、管理员审核和直观定时发布，配置项完整汉化。",
   "author": {
     "name": "CharQin（MaiBot 适配） / 原作：饰乐",
     "url": "https://github.com/CharQin"

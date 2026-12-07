@@ -11,8 +11,8 @@ from pydantic import model_validator
 
 from .adapter import AdapterClient
 
-
 HOST_DEFAULT_MODEL = "__host_default__"
+LATEST_CONFIG_VERSION = "1.0.7"
 REPEAT_TYPE = Literal[
     "daily",
     "weekdays",
@@ -102,7 +102,7 @@ class General(PluginConfigBase):
         widget="switch",
     )
     config_version: str = _ui_field(
-        "1.0.6",
+        LATEST_CONFIG_VERSION,
         label="配置版本",
         hint="配置结构版本，由插件自动维护，请勿手动修改。",
         hidden=True,
@@ -502,23 +502,29 @@ def _migrate_legacy_config(data: Any) -> Any:
     if not isinstance(plugin, dict):
         return migrated
     version = _version_tuple(plugin.get("config_version"))
+    if version >= (1, 0, 7):
+        return migrated
     if version >= (1, 0, 6):
+        plugin["config_version"] = LATEST_CONFIG_VERSION
         return migrated
     if version >= (1, 0, 4):
-        plugin["config_version"] = "1.0.6"
+        plugin["config_version"] = LATEST_CONFIG_VERSION
         return migrated
 
     comment = migrated.get("comment")
-    if isinstance(comment, dict) and version < (1, 0, 3):
-        if "read_prob" in comment:
-            try:
-                old_probability = float(comment.get("read_prob") or 0)
-            except (TypeError, ValueError):
-                old_probability = 0
-            comment["read_prob_permille"] = max(
-                0, min(1000, round(old_probability * 1000))
-            )
-            comment["read_prob"] = 0
+    if (
+        isinstance(comment, dict)
+        and version < (1, 0, 3)
+        and "read_prob" in comment
+    ):
+        try:
+            old_probability = float(comment.get("read_prob") or 0)
+        except (TypeError, ValueError):
+            old_probability = 0
+        comment["read_prob_permille"] = max(
+            0, min(1000, round(old_probability * 1000))
+        )
+        comment["read_prob"] = 0
 
     schedule = migrated.get("schedule")
     if isinstance(schedule, dict):
@@ -554,7 +560,7 @@ def _migrate_legacy_config(data: Any) -> Any:
                 repeat = "daily"
             schedule[f"{prefix}_repeat"] = repeat
 
-    plugin["config_version"] = "1.0.6"
+    plugin["config_version"] = LATEST_CONFIG_VERSION
     return migrated
 
 

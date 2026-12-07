@@ -4,6 +4,18 @@ from typing import Any
 from .constants import QZONE_CODE_OK, QZONE_CODE_UNKNOWN, QZONE_INTERNAL_META_KEY
 
 
+def normalize_code(value: object) -> int | object:
+    """把 CGI 常见的数字字符串返回码统一成 int。"""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped.lstrip("+-").isdigit():
+            try:
+                return int(stripped)
+            except ValueError:
+                return value
+    return value
+
+
 @dataclass(slots=True)
 class ApiResponse:
     """
@@ -26,39 +38,46 @@ class ApiResponse:
         data_key: str | None = None,
         success_code: int = QZONE_CODE_OK,
     ) -> "ApiResponse":
-        # 解析 code
-        code = raw.get(code_key, QZONE_CODE_UNKNOWN)
+        # 解析 code；QQ 空间部分接口会返回 "0"、"-3000" 等字符串。
+        code = normalize_code(raw.get(code_key, QZONE_CODE_UNKNOWN))
 
-        # 解析 message
+        # 解析 message。data 在点赞等接口中可能是字符串，不能直接调用 .get()。
         message = None
+        raw_data = raw.get("data")
         if isinstance(msg_key, tuple):
-            for k in msg_key:
-                if raw.get(k):
-                    message = raw.get(k)
+            for key in msg_key:
+                if raw.get(key) not in (None, ""):
+                    message = raw.get(key)
                     break
         else:
-            message = raw.get(msg_key) or raw.get("data", {}).get(msg_key) or code
+            if raw.get(msg_key) not in (None, ""):
+                message = raw.get(msg_key)
+            elif isinstance(raw_data, dict) and raw_data.get(msg_key) not in (None, ""):
+                message = raw_data.get(msg_key)
+
         # 成功
         if code == success_code:
-            data: dict[str, Any]
             if data_key is None:
-                data = dict(raw)
+                data: dict[str, Any] = dict(raw)
                 data.pop(QZONE_INTERNAL_META_KEY, None)
             else:
-                data = raw.get(data_key, {})
+                selected = raw.get(data_key, {})
+                data = selected if isinstance(selected, dict) else {"value": selected}
             return cls(
                 ok=True,
-                code=code,
+                code=int(code),
                 message=None,
                 data=data,
                 raw=raw,
             )
 
         # 失败
+        if message is None:
+            message = code
         return cls(
             ok=False,
-            code=code,
-            message=message,
+            code=int(code) if isinstance(code, int) else QZONE_CODE_UNKNOWN,
+            message=str(message),
             data={},
             raw=raw,
         )

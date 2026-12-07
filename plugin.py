@@ -17,6 +17,7 @@ from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
 
 from .core.adapter import AdapterClient
 from .core.config import HOST_DEFAULT_MODEL, PluginConfig, Settings
+from .core.errors import safe_error_text
 from .core.llm_action import LLMAction
 from .core.messages import (
     COMMAND,
@@ -26,7 +27,7 @@ from .core.messages import (
     command_parts,
     feed_args,
 )
-from .core.model import Post
+from .core.model import Comment, Post
 from .core.post_selections import PostSelections
 from .core.review import ReviewItem, ReviewStore
 from .core.schedule import ScheduleRunner, build_schedule_expression
@@ -50,9 +51,10 @@ HELP = (
     "看说说 / 赞说说 [@QQ号] [序号或范围]\n"
     "写说说 [主题]：AI 生成后提交管理员审核\n"
     "评说说 / 读说说 [@QQ号] [序号]：生成评论后提交管理员审核\n"
+    "回评 [短编号] [评论索引]：生成回复后提交管理员审核\n"
     "撤稿 <编号>：撤回自己尚未审核的稿件\n"
     "管理员：审核列表、查看稿件 <编号>、过稿 <编号>、拒稿 <编号> [理由]\n"
-    "管理员还可直接发说说、删说说和查看访客；回评规则见回评命令。\n"
+    "管理员还可直接发说说、删说说和查看访客。\n"
     "短编号取自你在本会话最近一次看帖或发帖，15 分钟内有效。"
 )
 
@@ -84,7 +86,7 @@ class QzonePlugin(MaiBotPlugin):
                 self.available_models = sorted(
                     {str(model).strip() for model in models if str(model).strip()}
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
                 self.available_models = []
                 self.ctx.logger.warning(
                     "读取宿主模型列表失败：%s", type(exc).__name__
@@ -246,10 +248,10 @@ class QzonePlugin(MaiBotPlugin):
                     answer = await self._run(verb, args, scope, msg)
             except (ValueError, RuntimeError) as exc:
                 answer = str(exc)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
                 # HTTP exceptions can contain signed URLs; never echo them into chat.
                 self.ctx.logger.warning(
-                    "空间命令 %s 失败：%s", verb, type(exc).__name__
+                    "空间命令 %s 失败：%s", verb, safe_error_text(exc)
                 )
                 answer = "QQ 空间请求失败，请检查适配器登录状态、空间访问权限和网络。"
             if answer:
@@ -274,7 +276,9 @@ class QzonePlugin(MaiBotPlugin):
     @staticmethod
     def _review_preview(item: ReviewItem, title: str) -> str:
         created = datetime.fromtimestamp(item.created_at).strftime("%Y-%m-%d %H:%M")
-        kind = "发帖" if item.kind == "publish" else "评论"
+        kind = {"publish": "发帖", "comment": "评论", "reply": "回复"}.get(
+            item.kind, item.kind
+        )
         lines = [
             f"{title}｜稿件#{item.id}",
             f"类型：{kind}",
@@ -291,30 +295,52 @@ class QzonePlugin(MaiBotPlugin):
         else:
             try:
                 post = Post.model_validate(item.post or {})
-            except Exception:
+            except Exception:  # noqa: BLE001 - plugin boundary
                 post = Post()
             lines.extend(
                 [
                     f"目标：{post.name or post.uin}（{post.uin}）",
                     f"原说说：\n{(post.text or post.rt_con or '（无正文）')[:1200]}",
-                    f"拟评论：\n{item.content}",
                 ]
             )
+            if item.kind == "reply":
+                try:
+                    target_comment = Comment.model_validate(item.target_comment or {})
+                except Exception:  # noqa: BLE001 - plugin boundary
+                    target_comment = Comment(
+                        uin=0,
+                        nickname="未知",
+                        content="",
+                        create_time=0,
+                    )
+                lines.append(
+                    f"被回复评论：\n{target_comment.nickname}：{target_comment.content}"
+                )
+                lines.append(f"拟回复：\n{item.content}")
+            else:
+                lines.append(f"拟评论：\n{item.content}")
         lines.append(f"处理：过稿 {item.id} / 拒稿 {item.id} [理由]")
         return "\n".join(lines)
 
     async def _send_review_preview(self, item, stream, title):
         await self.ctx.send.text(self._review_preview(item, title), stream)
         if item.image_count:
-            for raw in await self.reviews.read_images(item):
+            try:
+                images = await self.reviews.read_images(item)
+            except ValueError as exc:
+                await self.ctx.send.text(str(exc), stream)
+                return
+            for raw in images:
                 try:
                     sent = await self.ctx.send.image(
                         base64.b64encode(raw).decode("ascii"), stream
                     )
                     if not sent:
                         self.ctx.logger.warning("审核图片发送返回失败")
-                except Exception as exc:
-                    self.ctx.logger.warning("审核图片发送失败：%s", type(exc).__name__)
+                except Exception as exc:  # noqa: BLE001 - plugin boundary
+                    self.ctx.logger.warning(
+                        "审核图片发送失败：%s", safe_error_text(exc)
+                    )
 
     async def _announce_review(self, item, stream):
         await self._send_review_preview(item, stream, "已提交管理员审核")
@@ -322,7 +348,7 @@ class QzonePlugin(MaiBotPlugin):
         if notify_stream and notify_stream != stream:
             try:
                 await self._send_review_preview(item, notify_stream, "收到新稿件")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
                 self.ctx.logger.warning(
                     "审核通知发送失败：%s", type(exc).__name__
                 )
@@ -331,7 +357,7 @@ class QzonePlugin(MaiBotPlugin):
         if item.stream_id and item.stream_id != current_stream:
             try:
                 await self.ctx.send.text(text, item.stream_id)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
                 self.ctx.logger.warning(
                     "审核结果通知发送失败：%s", type(exc).__name__
                 )
@@ -368,6 +394,16 @@ class QzonePlugin(MaiBotPlugin):
         if not posts:
             return "所选范围没有可提交评论的说说"
         for post in posts:
+            existing = self.reviews.find_pending_target(
+                kind="comment",
+                requester_id=scope[2],
+                post_reference=post.reference,
+            )
+            if existing:
+                await self._send_review_preview(
+                    existing, stream, "该说说已有待审核评论"
+                )
+                continue
             content = await self.service.llm.generate_comment(post, umo=stream)
             item = await self.reviews.add(
                 kind="comment",
@@ -379,13 +415,56 @@ class QzonePlugin(MaiBotPlugin):
             )
             await self._announce_review(item, stream)
 
+    async def _queue_reply(self, args, scope, message):
+        stream = scope[1]
+        parts = args.split()
+        if len(parts) > 2:
+            raise ValueError("用法：回评 [短编号] [评论索引]")
+        post = await self.service.get_post_detail(
+            self.selections.resolve(scope, parts[0] if parts else 1)
+        )
+        uin = await self.service.get_uin()
+        comments = [comment for comment in post.comments if comment.uin != uin]
+        if not comments:
+            return "没有可回复的评论"
+        try:
+            target_comment = comments[int(parts[1]) if len(parts) == 2 else -1]
+        except (IndexError, ValueError):
+            raise ValueError(
+                f"评论索引无效：共有 {len(comments)} 条可回复评论，从 0 开始"
+            ) from None
+        existing = self.reviews.find_pending_target(
+            kind="reply",
+            requester_id=scope[2],
+            post_reference=post.reference,
+            comment_tid=target_comment.tid,
+        )
+        if existing:
+            await self._send_review_preview(existing, stream, "该评论已有待审核回复")
+            return
+        content = await self.service.llm.generate_reply(
+            post, target_comment, umo=stream
+        )
+        item = await self.reviews.add(
+            kind="reply",
+            requester_id=scope[2],
+            requester_name=self._requester_name(message, scope[2]),
+            stream_id=stream,
+            content=content,
+            post=post.model_dump(mode="json"),
+            target_comment=target_comment.model_dump(mode="json"),
+        )
+        await self._announce_review(item, stream)
+
     async def _review_list(self):
         pending = self.reviews.list_pending()
         if not pending:
             return "当前没有待审核稿件"
         lines = [f"待审核稿件 {len(pending)} 条："]
         for item in pending[-20:]:
-            label = "发帖" if item.kind == "publish" else "评论"
+            label = {"publish": "发帖", "comment": "评论", "reply": "回复"}.get(
+                item.kind, item.kind
+            )
             subject = item.content.replace("\n", " ")[:48]
             lines.append(
                 f"#{item.id}【{label}】{item.requester_name}：{subject or '（图片）'}"
@@ -409,7 +488,7 @@ class QzonePlugin(MaiBotPlugin):
                 self.selections.remember(scope, [post])
                 await self.reviews.mark(item, "approved", cleanup_images=True)
                 text = f"已通过稿件#{item.id}并发布\n{post.text}"
-            else:
+            elif item.kind == "comment":
                 post = Post.model_validate(item.post or {})
                 result = await self.service.comment_post(
                     post,
@@ -428,8 +507,21 @@ class QzonePlugin(MaiBotPlugin):
                         "approved",
                         reason="该说说已有本账号评论，未重复发送",
                     )
+            else:
+                post = Post.model_validate(item.post or {})
+                target_comment = Comment.model_validate(item.target_comment or {})
+                reply = await self.service.reply_to_comment(
+                    post,
+                    target_comment,
+                    content=item.content,
+                    umo=item.stream_id,
+                )
+                text = f"已通过稿件#{item.id}并回复 {target_comment.nickname}：{reply.content}"
+                await self.reviews.mark(item, "approved")
         except Exception as exc:
-            self.ctx.logger.warning("审核稿件#%s执行失败：%s", item.id, exc)
+            self.ctx.logger.warning(
+                "审核稿件#%s执行失败：%s", item.id, safe_error_text(exc)
+            )
             raise
         await self._notify_review_origin(
             item, "您的稿件已通过。\n" + text, scope[1]
@@ -487,24 +579,7 @@ class QzonePlugin(MaiBotPlugin):
             self.selections.discard(post)
             return "已删除说说"
         if verb in ("回评", "回复评论"):
-            parts = args.split()
-            if len(parts) > 2:
-                raise ValueError("用法：回评 [短编号] [评论索引]")
-            post = await service.get_post_detail(
-                self.selections.resolve(scope, parts[0] if parts else 1)
-            )
-            uin = await service.get_uin()
-            comments = [c for c in post.comments if c.uin != uin]
-            if not comments:
-                return "没有可回复的评论"
-            try:
-                comment = comments[int(parts[1]) if len(parts) == 2 else -1]
-            except (IndexError, ValueError):
-                raise ValueError(
-                    f"评论索引无效：共有 {len(comments)} 条可回复评论，从 0 开始"
-                ) from None
-            reply = await service.reply_to_comment(post, comment, umo=stream)
-            return f"已回复 {comment.nickname}：{reply.content}"
+            return await self._queue_reply(args, scope, message)
         comment = verb in ("评说说", "读说说", "评论说说")
         if comment:
             return await self._queue_comments(args, scope, message)
@@ -556,8 +631,8 @@ class QzonePlugin(MaiBotPlugin):
                     ).decode("ascii")
                     if await self.ctx.send.image(encoded, stream):
                         return
-            except Exception as exc:
-                self.ctx.logger.warning("空间卡片回退文字：%s", type(exc).__name__)
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                self.ctx.logger.warning("空间卡片回退文字：%s", safe_error_text(exc))
             finally:
                 if path:
                     path.unlink(missing_ok=True)
@@ -599,31 +674,71 @@ class QzonePlugin(MaiBotPlugin):
                 return {
                     "content": posts[0].to_str()[:3000] if posts else "没有可见说说"
                 }
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                self.ctx.logger.warning("空间查询工具失败：%s", safe_error_text(exc))
                 return {"content": "空间查询失败，请检查适配器和访问权限"}
 
     async def _notify(self, text):
-        if stream := self.config.schedule.notify_stream:
+        stream = self.config.schedule.notify_stream
+        if not stream:
+            return
+        try:
             await self.ctx.send.text(text, stream)
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            self.ctx.logger.warning("空间通知发送失败：%s", safe_error_text(exc))
 
     async def _scheduled_publish(self):
-        async with self.lock:
-            post = await self.service.generate_and_publish()
-            await self._notify("定时说说已发布：" + post.text)
+        try:
+            async with self.lock:
+                post = await self.service.generate_and_publish()
+                await self._notify("定时说说已发布：" + post.text)
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            reason = safe_error_text(exc)
+            self.ctx.logger.warning("空间定时发帖失败：%s", reason)
+            await self._notify("定时说说发布失败：" + reason)
 
     async def _auto_comment(self, target=None, stream=None):
         posts = await self.service.query_feeds(
-            target_id=target, num=1 if target else 5, no_self=True, no_commented=True
+            target_id=target,
+            num=1 if target else 5,
+            no_self=True,
+            no_commented=True,
+            lookahead=0 if target else 4,
         )
+        commented = 0
+        failures = []
         for post in posts:
+            label = post.name or str(post.uin)
             if str(post.uin) in self.config.comment.ignore_users:
                 continue
-            if await self.service.comment_post(post, once=True, umo=stream):
-                await self._notify(f"已自动评论 {post.name or post.uin} 的说说")
+            try:
+                result = await self.service.comment_post(
+                    post, once=True, umo=stream
+                )
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                reason = safe_error_text(exc)
+                failures.append(f"{label}：{reason}")
+                self.ctx.logger.warning("自动评论 %s 失败：%s", label, reason)
+                continue
+            if result:
+                commented += 1
+                await self._notify(f"已自动评论 {label} 的说说")
+        return commented, failures
 
     async def _scheduled_comment(self):
-        async with self.lock:
-            await self._auto_comment()
+        try:
+            async with self.lock:
+                commented, failures = await self._auto_comment()
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            reason = safe_error_text(exc)
+            self.ctx.logger.warning("空间定时评论失败：%s", reason)
+            await self._notify("定时评论失败：" + reason)
+            return
+        if failures:
+            detail = "\n".join(failures[:3])
+            await self._notify(
+                f"定时评论完成：成功 {commented} 条，失败 {len(failures)} 条\n{detail}"
+            )
 
     @HookHandler(
         "chat.receive.after_process",
@@ -660,8 +775,10 @@ class QzonePlugin(MaiBotPlugin):
                 try:
                     await self._assert_account(account)
                     await self._auto_comment(user, stream)
-                except Exception as exc:
-                    self.ctx.logger.warning("空间自动评论失败：%s", type(exc).__name__)
+                except Exception as exc:  # noqa: BLE001 - plugin boundary
+                    self.ctx.logger.warning(
+                        "空间自动评论失败：%s", safe_error_text(exc)
+                    )
 
         self.auto_task = asyncio.create_task(run())
 
@@ -680,7 +797,10 @@ class QzonePlugin(MaiBotPlugin):
                         for p in posts
                     ],
                 }
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                self.ctx.logger.warning(
+                    "WebUI 空间动态读取失败：%s", safe_error_text(exc)
+                )
                 return {
                     "status": "未能读取好友动态，请检查连接状态和空间权限",
                     "posts": [],
@@ -692,7 +812,10 @@ class QzonePlugin(MaiBotPlugin):
             try:
                 uin, name = await self.service.get_account()
                 account = f"{name}（{uin}）"
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - plugin boundary
+                self.ctx.logger.warning(
+                    "WebUI 空间账号读取失败：%s", safe_error_text(exc)
+                )
                 account = "未连接，请检查 QQ 适配器、插件配置和登录状态"
             adapter_label = (
                 "SnowLuma 适配器"

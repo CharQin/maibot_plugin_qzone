@@ -42,9 +42,9 @@ class ResourceFetcher:
                 if item.is_file() and now - item.stat().st_mtime > self._CACHE_TTL:
                     try:
                         item.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-        except Exception as exc:
+                    except OSError as exc:
+                        logger.debug("删除过期资源失败: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - filesystem cleanup boundary
             logger.debug(f"清理过期资源缓存异常: {exc}")
 
     def _is_cache_valid(self, path: Path) -> bool:
@@ -126,8 +126,8 @@ class ResourceFetcher:
 
             try:
                 return await self._download_with_aiohttp(url)
-            except Exception as exc:
-                errors.append(str(exc))
+            except Exception as exc:  # noqa: BLE001 - media retry boundary
+                errors.append(type(exc).__name__)
 
         logger.error(f"下载资源失败: {url} -> {' | '.join(errors)}")
         return None
@@ -141,19 +141,21 @@ class ResourceFetcher:
             sock_read=max(request_timeout, 20),
         )
         connector = aiohttp.TCPConnector(family=socket.AF_INET, ttl_dns_cache=300)
-        async with aiohttp.ClientSession(
-            timeout=timeout,
-            connector=connector,
-            headers=self._headers,
-            trust_env=True,
-        ) as session:
-            async with session.get(url, allow_redirects=False) as response:
-                response.raise_for_status()
-                if response.status != 200:
-                    raise ValueError("unexpected media status")
-                buf = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    buf.extend(chunk)
-                    if len(buf) > 12 * 1024 * 1024:
-                        raise ValueError("image too large")
-                return bytes(buf)
+        async with (
+            aiohttp.ClientSession(
+                timeout=timeout,
+                connector=connector,
+                headers=self._headers,
+                trust_env=True,
+            ) as session,
+            session.get(url, allow_redirects=False) as response,
+        ):
+            response.raise_for_status()
+            if response.status != 200:
+                raise ValueError("unexpected media status")
+            buf = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                buf.extend(chunk)
+                if len(buf) > 12 * 1024 * 1024:
+                    raise ValueError("image too large")
+            return bytes(buf)

@@ -20,7 +20,7 @@ class OneBotQzoneAPI(QzoneBackend):
         if data is None:
             return {}
         if not isinstance(data, dict):
-            raise RuntimeError(f"{action}: OneBot 返回格式异常")
+            raise RuntimeError(f"{action}: OneBot 返回格式异常")  # noqa: TRY004
         return data
 
     async def get_uin(self) -> int:
@@ -36,62 +36,88 @@ class OneBotQzoneAPI(QzoneBackend):
 
     async def list_posts(self, target_id: str, pos: int, num: int) -> list[Post]:
         posts: list[Post] = []
+        offset = pos
         while len(posts) < num:
             data = await self._call(
                 "get_qzone_msg_list",
                 target_uin=int(target_id),
-                pos=pos + len(posts),
+                pos=offset,
                 num=min(100, num - len(posts)),
             )
             items = data.get("msglist")
             if not isinstance(items, list):
-                raise RuntimeError("OneBot 说说列表返回格式异常")
+                raise RuntimeError("OneBot 说说列表返回格式异常")  # noqa: TRY004
             if not items:
                 break
-            posts.extend(
-                Post(
-                    uin=int(target_id),
-                    tid=item["tid"] or None,
-                    name=target_id,
-                    text=item.get("content") or "",
-                    images=item.get("images") or [],
-                    create_time=item.get("time") or 0,
+            for item in items:
+                if not isinstance(item, dict) or not item.get("tid"):
+                    continue
+                posts.append(
+                    Post(
+                        uin=int(target_id),
+                        tid=str(item["tid"]),
+                        name=target_id,
+                        text=str(item.get("content") or ""),
+                        images=item.get("images") or [],
+                        create_time=item.get("time") or 0,
+                    )
                 )
-                for item in items[: num - len(posts)]
-            )
-            if pos + len(posts) >= data.get("total", pos + len(posts)):
+                if len(posts) >= num:
+                    break
+            offset += len(items)
+            try:
+                total = int(data.get("total") or offset)
+            except (TypeError, ValueError):
+                total = offset
+            if offset >= total:
                 break
-        return posts
+        return posts[:num]
 
     async def list_recent_posts(self, pos: int, num: int) -> list[Post]:
         posts: list[Post] = []
         params: dict[str, Any] = {}
-        seen: set[str] = set()
+        seen_cursors: set[str] = set()
+        seen_posts: set[tuple[int, str]] = set()
         while len(posts) < pos + num:
             data = await self._call(
                 "get_qzone_feeds", count=min(50, pos + num), **params
             )
             items = data.get("feeds")
             if not isinstance(items, list):
-                raise RuntimeError("OneBot 好友动态返回格式异常")
-            posts.extend(
-                Post(
-                    uin=item["uin"],
-                    tid=item["tid"],
-                    name=item.get("nickname") or "",
-                    text=item.get("content") or "",
-                    images=item.get("images") or [],
-                    create_time=item.get("time") or 0,
+                raise RuntimeError("OneBot 好友动态返回格式异常")  # noqa: TRY004
+            if not items:
+                break
+            for item in items:
+                if (
+                    not isinstance(item, dict)
+                    or not item.get("tid")
+                    or not item.get("uin")
+                ):
+                    continue
+                try:
+                    key = (int(item["uin"]), str(item["tid"]))
+                except (TypeError, ValueError):
+                    continue
+                if key in seen_posts:
+                    continue
+                seen_posts.add(key)
+                posts.append(
+                    Post(
+                        uin=key[0],
+                        tid=key[1],
+                        name=str(item.get("nickname") or ""),
+                        text=str(item.get("content") or ""),
+                        images=item.get("images") or [],
+                        create_time=item.get("time") or 0,
+                    )
                 )
-                for item in items
-                if item.get("tid") and item.get("uin")
-            )
             cursor = data.get("next_cursor")
             if not data.get("has_more") or not cursor:
                 break
-            if cursor in seen:
+            cursor_key = str(cursor)
+            if cursor_key in seen_cursors:
                 raise RuntimeError("OneBot 好友动态分页游标重复")
-            seen.add(cursor)
+            seen_cursors.add(cursor_key)
             params["cursor"] = cursor
         return posts[pos : pos + num]
 
