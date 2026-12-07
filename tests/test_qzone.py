@@ -28,6 +28,8 @@ class Host:
         self.sent = []
         self.sent_images = []
         self.calls = []
+        self.api_names = []
+        self.accepted_api_names = None
         self.history = None
         self.llm_failures_remaining = 0
         self.llm_prompts = []
@@ -56,7 +58,14 @@ class Host:
             self.sent_images.append(args["image_base64"])
             return {"success": True}
         if cap == "api.call":
-            assert args["api_name"].endswith("-adapter.adapter.napcat.action.call")
+            api_name = str(args["api_name"])
+            self.api_names.append(api_name)
+            if (
+                self.accepted_api_names is not None
+                and api_name not in self.accepted_api_names
+            ):
+                return {"success": False, "error": f"未找到 API 提供方插件: {api_name}"}
+            assert api_name.endswith("adapter.napcat.action.call")
             a, params = args["args"]["action_name"], args["args"]["params"]
             self.actions.append((a, params))
             data = {
@@ -623,6 +632,26 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         with Image.open(path) as image:
             self.assertEqual(image.format, "PNG")
             self.assertGreater(image.width, 100)
+
+    async def test_legacy_snowluma_api_endpoint_fallback(self):
+        self.host.accepted_api_names = {
+            "local.snowluma-legacy.adapter.napcat.action.call",
+            "adapter.napcat.action.call",
+        }
+        status = await self.plugin.webui_status()
+        self.assertIn("10000", status["account"])
+        self.assertEqual(
+            self.host.api_names[0],
+            "maibot-team.snowluma-adapter.adapter.napcat.action.call",
+        )
+        self.assertEqual(
+            self.plugin.runtime.client._resolved_api_name,
+            "local.snowluma-legacy.adapter.napcat.action.call",
+        )
+        self.assertIn(
+            "local.snowluma-legacy.adapter.napcat.action.call",
+            self.host.api_names,
+        )
 
     async def test_webui_and_expired_selection(self):
         status = await self.plugin.webui_status()
