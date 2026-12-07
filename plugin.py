@@ -322,25 +322,106 @@ class QzonePlugin(MaiBotPlugin):
         lines.append(f"处理：过稿 {item.id} / 拒稿 {item.id} [理由]")
         return "\n".join(lines)
 
+    @staticmethod
+    def _review_card_post(item, title):
+        created = datetime.fromtimestamp(item.created_at).strftime("%Y-%m-%d %H:%M")
+        kind = {"publish": "发帖", "comment": "评论", "reply": "回复"}.get(
+            item.kind, item.kind
+        )
+        details = [
+            f"{title}｜稿件#{item.id}",
+            f"类型：{kind}",
+            f"提交人：{item.requester_name}（{item.requester_id}）",
+            f"提交时间：{created}",
+            f"来源会话：{item.stream_id}",
+        ]
+
+        if item.kind == "publish":
+            if item.topic:
+                details.append(f"主题：{item.topic}")
+            if item.image_count:
+                details.append(f"图片：{item.image_count} 张")
+            details.append(f"审核操作：过稿 {item.id} / 拒稿 {item.id} [理由]")
+            return Post(
+                name=item.requester_name or item.requester_id,
+                text=item.content or "（纯图片投稿）",
+                create_time=item.created_at,
+                extra_text="\n".join(details),
+            )
+
+        try:
+            post = Post.model_validate(item.post or {})
+        except Exception:  # noqa: BLE001 - plugin boundary
+            post = Post(create_time=item.created_at)
+        details.append(f"目标：{post.name or post.uin}（{post.uin}）")
+        if item.kind == "reply":
+            try:
+                target_comment = Comment.model_validate(item.target_comment or {})
+            except Exception:  # noqa: BLE001 - plugin boundary
+                target_comment = Comment(
+                    uin=0,
+                    nickname="未知",
+                    content="",
+                    create_time=0,
+                )
+            details.extend(
+                [
+                    f"被回复评论：\n{target_comment.nickname}：{target_comment.content}",
+                    f"拟回复：\n{item.content}",
+                ]
+            )
+        else:
+            details.append(f"拟评论：\n{item.content}")
+        details.append(f"审核操作：过稿 {item.id} / 拒稿 {item.id} [理由]")
+
+        # 审核卡片复用原说说内容，但不重新请求头像和图片；审核图片单独嵌入。
+        return post.model_copy(
+            update={
+                "name": post.name or "原说说",
+                "uin": 0,
+                "avatar_url": None,
+                "images": [],
+                "videos": [],
+                "extra_text": "\n".join(details),
+            }
+        )
+
     async def _send_review_preview(self, item, stream, title):
-        await self.ctx.send.text(self._review_preview(item, title), stream)
+        images = []
         if item.image_count:
             try:
                 images = await self.reviews.read_images(item)
             except ValueError as exc:
                 await self.ctx.send.text(str(exc), stream)
                 return
-            for raw in images:
-                try:
-                    sent = await self.ctx.send.image(
-                        base64.b64encode(raw).decode("ascii"), stream
-                    )
-                    if not sent:
-                        self.ctx.logger.warning("审核图片发送返回失败")
-                except Exception as exc:  # noqa: BLE001 - plugin boundary
-                    self.ctx.logger.warning(
-                        "审核图片发送失败：%s", safe_error_text(exc)
-                    )
+
+        path = None
+        try:
+            from .core.renderer import QzoneCardRenderer
+
+            if self.renderer is None:
+                self.renderer = QzoneCardRenderer(self.runtime)
+            preview = self._review_card_post(item, title)
+            path = await self.renderer.render_post(preview, local_images=images)
+            if path:
+                encoded = base64.b64encode(
+                    await asyncio.to_thread(path.read_bytes)
+                ).decode("ascii")
+                await self.ctx.send.text(
+                    f"{title}｜稿件#{item.id}", stream
+                )
+                if await self.ctx.send.image(encoded, stream):
+                    return
+                self.ctx.logger.warning("审核卡片发送返回失败，回退文字详情")
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            self.ctx.logger.warning(
+                "审核卡片渲染失败，回退文字：%s", safe_error_text(exc)
+            )
+        finally:
+            if path:
+                path.unlink(missing_ok=True)
+
+        await self.ctx.send.text(self._review_preview(item, title), stream)
 
     async def _announce_review(self, item, stream):
         await self._send_review_preview(item, stream, "已提交管理员审核")

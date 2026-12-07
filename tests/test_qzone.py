@@ -233,6 +233,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.cmd("回复评论 1 -1")
         self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertEqual(len(self.host.sent_images), 2)
         self.assertNotIn("comment_qzone", dict(self.host.actions))
         await self.cmd("过稿 2")
         self.assertIn("回复 访客", self.host.sent[-1])
@@ -325,8 +326,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_admin_comment_waits_for_approval(self):
         await self.cmd("查看说说 @22222 1", user="33333")
+        images_before = len(self.host.sent_images)
         await self.cmd("读说说 1", user="33333")
         self.assertIn("已提交管理员审核", self.host.sent[-1])
+        self.assertEqual(len(self.host.sent_images), images_before + 1)
         self.assertEqual(
             [k for k, _ in self.host.actions].count("comment_qzone"), 0
         )
@@ -357,6 +360,44 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             ["base64://cXVldWVkLWltZw=="],
         )
 
+    async def test_review_messages_are_rendered_as_png_cards(self):
+        from io import BytesIO
+
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (48, 32), (34, 120, 200)).save(buffer, format="PNG")
+        img = {
+            "type": "image",
+            "binary_data_base64": base64.b64encode(buffer.getvalue()).decode(),
+        }
+        await self.cmd(
+            "写说说 图文审核",
+            user="33333",
+            segments=[{"type": "text", "data": "写说说 图文审核"}, img],
+        )
+        self.assertEqual(len(self.host.sent_images), 1)
+        self.assertEqual(self.host.sent[-1], "已提交管理员审核｜稿件#1")
+        with Image.open(BytesIO(base64.b64decode(self.host.sent_images[0]))) as card:
+            self.assertEqual(card.format, "PNG")
+            self.assertGreater(card.width, 100)
+            self.assertGreater(card.height, 100)
+
+        await self.cmd("查看稿件 1")
+        self.assertEqual(len(self.host.sent_images), 2)
+        self.assertEqual(self.host.sent[-1], "待审核稿件｜稿件#1")
+
+    async def test_review_card_failure_falls_back_to_complete_text(self):
+        with patch(
+            "maibot_qzone.core.renderer.qzone_renderer.QzoneCardRenderer.render_post",
+            new=AsyncMock(return_value=None),
+        ):
+            await self.cmd("写说说 回退测试", user="33333")
+        self.assertEqual(self.host.sent_images, [])
+        self.assertIn("已提交管理员审核｜稿件#1", self.host.sent[-1])
+        self.assertIn("正文：\n阳光很好。", self.host.sent[-1])
+        self.assertIn("处理：过稿 1", self.host.sent[-1])
+
     async def test_missing_review_image_never_posts_text_only(self):
         img = {
             "type": "image",
@@ -369,8 +410,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
         item = self.plugin.reviews.list_pending()[0]
         (self.plugin.reviews.image_dir / item.images[0]).unlink()
+        images_sent = len(self.host.sent_images)
+        await self.cmd("查看稿件 1")
+        self.assertIn("审核图片已丢失", self.host.sent[-1])
+        self.assertEqual(len(self.host.sent_images), images_sent)
         await self.cmd("过稿 1")
         self.assertIn("审核图片已丢失", self.host.sent[-1])
+        self.assertEqual(len(self.host.sent_images), images_sent)
         self.assertNotIn("send_qzone_msg", dict(self.host.actions))
 
     async def test_images_replied_and_inline(self):
