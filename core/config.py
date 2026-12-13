@@ -11,8 +11,25 @@ from pydantic import model_validator
 
 from .adapter import AdapterClient
 
+DEFAULT_POST_PROMPT = "## 找出一个你感兴趣的主题来写一句吐槽或感慨，注意精简"
+DEFAULT_COMMENT_PROMPT = (
+    "生成一句简短、直接、贴题、犀利的评论, 不要解释、不做自我描述、不分选项"
+)
+DEFAULT_REPLY_PROMPT = (
+    "这条帖子收到了一条评论，请回复此条评论, 不要解释、不做自我描述、不分选项"
+)
+_LEGACY_DEFAULT_REPLY_PROMPTS = {
+    "结合说说正文，简短回复指定评论。",
+    DEFAULT_REPLY_PROMPT,
+}
 HOST_DEFAULT_MODEL = "__host_default__"
-LATEST_CONFIG_VERSION = "1.0.8"
+LATEST_CONFIG_VERSION = "1.0.9"
+TARGET_SCOPE_TYPE = Literal["friends_and_groups", "friends_only", "groups_only"]
+TARGET_SCOPE_CHOICES = {
+    "friends_and_groups": "好友与所有群成员",
+    "friends_only": "仅好友",
+    "groups_only": "仅群成员",
+}
 REPEAT_TYPE = Literal[
     "daily",
     "weekdays",
@@ -202,25 +219,26 @@ class AI(PluginConfigBase):
         placeholder="留空使用默认模型",
     )
     post_prompt: str = _ui_field(
-        "写一条自然、简短的 QQ 空间说说。",
+        DEFAULT_POST_PROMPT,
         label="自动写帖提示词",
-        hint="AI 生成 QQ 空间说说时使用的提示词。",
+        hint="AI 生成 QQ 空间说说时使用的提示词（支持 {current_time} / {scene}）。",
         widget="textarea",
         rows=5,
     )
     comment_prompt: str = _ui_field(
-        "给这条说说写一句自然、贴合内容的评论。",
+        DEFAULT_COMMENT_PROMPT,
         label="评论提示词",
-        hint="AI 给好友说说写评论时使用的提示词。",
+        hint="AI 给他人说说写评论时使用的提示词（支持 {current_time} / {scene}）。",
         widget="textarea",
         rows=4,
     )
     reply_prompt: str = _ui_field(
-        "结合说说正文，简短回复指定评论。",
-        label="回评提示词",
-        hint="AI 回复说说评论时使用的提示词。",
+        DEFAULT_REPLY_PROMPT,
+        label="旧版回评提示词",
+        hint="已迁移至「回评设置」，仅供旧配置兼容。",
         widget="textarea",
         rows=4,
+        hidden=True,
     )
     history_stream: str = _ui_field(
         "",
@@ -257,31 +275,108 @@ class AI(PluginConfigBase):
         ge=0,
         le=1000,
     )
+    enable_vision_comment: bool = _ui_field(
+        True,
+        label="评论时看图（多模态）",
+        hint="开启后，AI 评论带图说说时会先下载配图并交给视觉模型理解画面，不支持或失败时自动降级为纯文本评论。",
+        widget="switch",
+    )
+    vision_model: str = _ui_field(
+        "",
+        label="看图模型",
+        hint="评论带图说说时使用的视觉模型任务（例如 vlm）；留空自动优先使用宿主 vlm 任务或当前 AI 模型。",
+        widget="input",
+        placeholder="留空自动选择（优先 vlm）",
+    )
+    vision_max_images: int = _ui_field(
+        3,
+        label="单条说说最多看图数",
+        hint="评论带图说说时最多向视觉模型发送几张图片，范围 1～9。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=9,
+    )
     allow_view_tool: bool = _ui_field(
         False,
         label="允许 AI 主动查看空间",
-        hint="允许麦麦在 QQ 会话中自行读取说说，仅提供只读查询工具。",
+        hint="允许麦麦在 QQ 会话中自行调用工具读取说说并记住短编号。",
+        widget="switch",
+    )
+    allow_action_tools: bool = _ui_field(
+        False,
+        label="允许 AI 主动操作空间",
+        hint="允许麦麦在对话中主动调用点赞、评论、发说说、删说说工具（删说说始终仅限管理员）。",
+        widget="switch",
+    )
+    tool_require_review: bool = _ui_field(
+        True,
+        label="AI 工具发帖与评论需审核",
+        hint="开启后，AI 调用发帖/评论工具会先进入管理员审核队列；关闭时评论直接发送、发帖仅限管理员直发。",
         widget="switch",
     )
 
 
 class CommentSettings(PluginConfigBase):
-    """收到聊天消息后按概率查看并评论好友说说。"""
+    """自动浏览并评论好友与群成员说说。"""
 
     __ui_label__ = "自动评论"
     __ui_icon__ = "message-circle"
     __ui_order__ = 4
 
+    target_scope: TARGET_SCOPE_TYPE = _ui_field(
+        "friends_and_groups",
+        label="自动评论目标范围",
+        hint="定时自动评论随机选人的范围，支持好友以及所有群聊成员；遇到无权限访问的空间会自动静默跳过。",
+        widget="select",
+        choices=TARGET_SCOPE_CHOICES,
+    )
+    user_cooldown_days: int = _ui_field(
+        7,
+        label="同一人自动查看间隔（天）",
+        hint="同一 QQ 号在该天数内最多被自动查看一次，默认 7 天（一周）；手动指令触发不受限制。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=30,
+    )
+    post_pos_min: int = _ui_field(
+        1,
+        label="随机查看说说起始序号",
+        hint="自动查看某人空间时，从第几条说说开始随机抽取（1 表示最新一条）。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=50,
+    )
+    post_pos_max: int = _ui_field(
+        5,
+        label="随机查看说说结束序号",
+        hint="自动查看某人空间时，最多随机抽到第几条说说；每次仅随机查看 1 条，已评论过的不再查看。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=50,
+    )
+    max_per_run: int = _ui_field(
+        1,
+        label="每次定时评论人数",
+        hint="每次定时评论触发时，随机挑选并成功评论的人数上限，默认 1 人。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=10,
+    )
     like_when_comment: bool = _ui_field(
         True,
         label="评论时自动点赞",
-        hint="AI 评论好友说说时，同时给该说说点赞。",
+        hint="AI 评论他人说说时，同时给该说说点赞。",
         widget="switch",
     )
     read_prob_permille: int = _ui_field(
         0,
         label="随机评论概率（‰）",
-        hint="按千分率计算：20 表示 20‰（2%），1000 表示 100%；0 表示关闭。",
+        hint="收到聊天消息时触发评论发言人空间的千分率：20 表示 20‰（2%），0 表示关闭。",
         widget="slider",
         ge=0,
         le=1000,
@@ -298,12 +393,68 @@ class CommentSettings(PluginConfigBase):
     )
     watch_streams: list[str] = _ui_list_field(
         label="触发评论的聊天流",
-        hint="只有这些聊天流中的消息才会触发自动评论；留空完全不触发。",
+        hint="只有这些聊天流中的消息才会触发随机评论；留空不触发消息随机评论。",
         widget="chat-stream",
     )
     ignore_users: list[str] = _ui_list_field(
         label="自动评论忽略名单",
-        hint="不自动评论这些 QQ 号发布的说说。",
+        hint="不自动查看和评论这些 QQ 号的空间。",
+        placeholder="输入 QQ 号后按回车",
+    )
+    ignore_groups: list[str] = _ui_list_field(
+        label="自动评论忽略群聊",
+        hint="从群成员中随机挑选空间目标时，跳过这些群号。",
+        placeholder="输入群号后按回车",
+    )
+
+
+class ReplySettings(PluginConfigBase):
+    """回复自己说说下评论的提示词与自动回评设置。"""
+
+    __ui_label__ = "回评设置"
+    __ui_icon__ = "reply"
+    __ui_order__ = 5
+
+    reply_prompt: str = _ui_field(
+        DEFAULT_REPLY_PROMPT,
+        label="回评提示词",
+        hint="AI 回复说说评论时使用的提示词（手动回评与自动回评共用，支持 {current_time} / {scene}）。",
+        widget="textarea",
+        rows=4,
+    )
+    auto_reply_enabled: bool = _ui_field(
+        False,
+        label="启用自动回评",
+        hint="开启后，按下方间隔自动检查自己近期说说下的新评论并生成回复。",
+        widget="switch",
+    )
+    auto_reply_require_review: bool = _ui_field(
+        True,
+        label="自动回评需管理员审核",
+        hint="开启后，自动生成的回复先进入审核队列并推送审核卡片，管理员过稿后才发送；关闭则直接回复。",
+        widget="switch",
+    )
+    check_interval_minutes: int = _ui_field(
+        30,
+        label="检查新评论间隔（分钟）",
+        hint="自动回评定时检查自己说说评论区的间隔分钟数，范围 5～1440。",
+        widget="number",
+        step=1,
+        ge=5,
+        le=1440,
+    )
+    check_post_count: int = _ui_field(
+        3,
+        label="检查自己最近说说条数",
+        hint="每次自动回评检查自己最近的几条说说，范围 1～10。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=10,
+    )
+    ignore_users: list[str] = _ui_list_field(
+        label="自动回评忽略名单",
+        hint="不自动回复这些 QQ 号留下的评论。",
         placeholder="输入 QQ 号后按回车",
     )
 
@@ -313,7 +464,7 @@ class Schedule(PluginConfigBase):
 
     __ui_label__ = "定时任务"
     __ui_icon__ = "clock"
-    __ui_order__ = 5
+    __ui_order__ = 6
 
     timezone: str = _ui_field(
         "Asia/Shanghai",
@@ -362,25 +513,55 @@ class Schedule(PluginConfigBase):
         le=59,
         group="定时发帖",
     )
+    publish_jitter_minutes: int = _ui_field(
+        0,
+        label="发帖时间漂移（±分钟）",
+        hint="在设定时间前后随机偏移 0～N 分钟（例如填 30 表示 ±30 分钟内随机触发）；0 表示准点。",
+        widget="number",
+        step=1,
+        ge=0,
+        le=120,
+        group="定时发帖",
+    )
+    publish_base_prob: int = _ui_field(
+        100,
+        label="定时发帖基础概率（%）",
+        hint="每次到达定时发帖时间时的基础触发概率（1～100%）；填 100 表示每次必触发。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=100,
+        group="定时发帖",
+    )
+    publish_prob_step: int = _ui_field(
+        0,
+        label="未触发时递增概率（%）",
+        hint="本次定时发帖未命中概率时，下次触发概率增加的百分点（0～100%），上限 100%；触发一次后恢复为基础概率。",
+        widget="number",
+        step=1,
+        ge=0,
+        le=100,
+        group="定时发帖",
+    )
     publish_offset_before: int = _ui_field(
         0,
-        label="最多提前（秒）",
-        hint="每次定时发帖会在设定时间前随机提前 0～N 秒；填 0 表示不提前。",
+        label="旧版最多提前（秒）",
+        hint="已简化为「发帖时间漂移（±分钟）」，仅供旧配置自动迁移。",
         widget="number",
         step=1,
         ge=0,
         le=3600,
-        group="定时发帖",
+        hidden=True,
     )
     publish_offset_after: int = _ui_field(
         0,
-        label="最多延后（秒）",
-        hint="每次定时发帖会在设定时间后随机延后 0～N 秒；填 0 表示不延后。",
+        label="旧版最多延后（秒）",
+        hint="已简化为「发帖时间漂移（±分钟）」，仅供旧配置自动迁移。",
         widget="number",
         step=1,
         ge=0,
         le=3600,
-        group="定时发帖",
+        hidden=True,
     )
     comment_enabled: bool = _ui_field(
         False,
@@ -420,6 +601,16 @@ class Schedule(PluginConfigBase):
         widget="number",
         ge=0,
         le=59,
+        group="定时评论",
+    )
+    comment_jitter_minutes: int = _ui_field(
+        0,
+        label="评论时间漂移（±分钟）",
+        hint="在设定评论时间前后随机偏移 0～N 分钟（例如填 30 表示 ±30 分钟内随机触发）；0 表示准点。",
+        widget="number",
+        step=1,
+        ge=0,
+        le=120,
         group="定时评论",
     )
     publish_frequency: Literal["daily", "weekdays", "weekly"] = _ui_field(
@@ -521,6 +712,34 @@ def _version_tuple(version: Any) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", str(version or ""))[:3])
 
 
+def _migrate_v109_fields(migrated: dict[str, Any]) -> None:
+    """将旧版提前/延后秒数合并为 ±分钟漂移，并将 ai.reply_prompt 迁至 reply.reply_prompt。"""
+    schedule = migrated.get("schedule")
+    if isinstance(schedule, dict):
+        try:
+            jitter_val = int(schedule.get("publish_jitter_minutes") or 0)
+            before_sec = max(0, int(schedule.get("publish_offset_before") or 0))
+            after_sec = max(0, int(schedule.get("publish_offset_after") or 0))
+        except (TypeError, ValueError):
+            jitter_val = before_sec = after_sec = 0
+        max_sec = max(before_sec, after_sec)
+        if jitter_val == 0 and max_sec > 0:
+            schedule["publish_jitter_minutes"] = max(1, min(120, round(max_sec / 60)))
+            schedule["publish_offset_before"] = 0
+            schedule["publish_offset_after"] = 0
+
+    ai = migrated.get("ai")
+    if isinstance(ai, dict):
+        old_reply = str(ai.get("reply_prompt") or "").strip()
+        if old_reply and old_reply not in _LEGACY_DEFAULT_REPLY_PROMPTS:
+            reply = migrated.setdefault("reply", {})
+            if isinstance(reply, dict):
+                cur_reply = str(reply.get("reply_prompt") or "").strip()
+                if not cur_reply or cur_reply in _LEGACY_DEFAULT_REPLY_PROMPTS:
+                    reply["reply_prompt"] = old_reply
+                    ai["reply_prompt"] = DEFAULT_REPLY_PROMPT
+
+
 def _migrate_legacy_config(data: Any) -> Any:
     """把旧版 cron、概率和拆分式星期设置迁移到最新配置结构。"""
     if not isinstance(data, dict):
@@ -530,61 +749,61 @@ def _migrate_legacy_config(data: Any) -> Any:
     if not isinstance(plugin, dict):
         return migrated
     version = _version_tuple(plugin.get("config_version"))
-    if version >= (1, 0, 8):
-        return migrated
-    if version >= (1, 0, 4):
-        plugin["config_version"] = LATEST_CONFIG_VERSION
+    if version >= (1, 0, 9):
+        _migrate_v109_fields(migrated)
         return migrated
 
-    comment = migrated.get("comment")
-    if (
-        isinstance(comment, dict)
-        and version < (1, 0, 3)
-        and "read_prob" in comment
-    ):
-        try:
-            old_probability = float(comment.get("read_prob") or 0)
-        except (TypeError, ValueError):
-            old_probability = 0
-        comment["read_prob_permille"] = max(
-            0, min(1000, round(old_probability * 1000))
-        )
-        comment["read_prob"] = 0
+    if version < (1, 0, 4):
+        comment = migrated.get("comment")
+        if (
+            isinstance(comment, dict)
+            and version < (1, 0, 3)
+            and "read_prob" in comment
+        ):
+            try:
+                old_probability = float(comment.get("read_prob") or 0)
+            except (TypeError, ValueError):
+                old_probability = 0
+            comment["read_prob_permille"] = max(
+                0, min(1000, round(old_probability * 1000))
+            )
+            comment["read_prob"] = 0
 
-    schedule = migrated.get("schedule")
-    if isinstance(schedule, dict):
-        if version < (1, 0, 3):
+        schedule = migrated.get("schedule")
+        if isinstance(schedule, dict):
+            if version < (1, 0, 3):
+                for prefix in ("publish", "comment"):
+                    parsed = _legacy_cron_values(schedule.get(f"{prefix}_cron"))
+                    if parsed is None:
+                        continue
+                    schedule[f"{prefix}_enabled"] = parsed["enabled"]
+                    schedule[f"{prefix}_frequency"] = parsed["frequency"]
+                    schedule[f"{prefix}_weekday"] = parsed["weekday"]
+                    schedule[f"{prefix}_hour"] = parsed["hour"]
+                    schedule[f"{prefix}_minute"] = parsed["minute"]
+                    schedule[f"{prefix}_cron"] = ""
+
+            weekday_names = {
+                "1": "monday",
+                "2": "tuesday",
+                "3": "wednesday",
+                "4": "thursday",
+                "5": "friday",
+                "6": "saturday",
+                "0": "sunday",
+            }
             for prefix in ("publish", "comment"):
-                parsed = _legacy_cron_values(schedule.get(f"{prefix}_cron"))
-                if parsed is None:
-                    continue
-                schedule[f"{prefix}_enabled"] = parsed["enabled"]
-                schedule[f"{prefix}_frequency"] = parsed["frequency"]
-                schedule[f"{prefix}_weekday"] = parsed["weekday"]
-                schedule[f"{prefix}_hour"] = parsed["hour"]
-                schedule[f"{prefix}_minute"] = parsed["minute"]
-                schedule[f"{prefix}_cron"] = ""
+                frequency = str(schedule.get(f"{prefix}_frequency") or "daily")
+                weekday = str(schedule.get(f"{prefix}_weekday") or "1")
+                if frequency == "weekdays":
+                    repeat = "weekdays"
+                elif frequency == "weekly":
+                    repeat = weekday_names.get(weekday, "monday")
+                else:
+                    repeat = "daily"
+                schedule[f"{prefix}_repeat"] = repeat
 
-        weekday_names = {
-            "1": "monday",
-            "2": "tuesday",
-            "3": "wednesday",
-            "4": "thursday",
-            "5": "friday",
-            "6": "saturday",
-            "0": "sunday",
-        }
-        for prefix in ("publish", "comment"):
-            frequency = str(schedule.get(f"{prefix}_frequency") or "daily")
-            weekday = str(schedule.get(f"{prefix}_weekday") or "1")
-            if frequency == "weekdays":
-                repeat = "weekdays"
-            elif frequency == "weekly":
-                repeat = weekday_names.get(weekday, "monday")
-            else:
-                repeat = "daily"
-            schedule[f"{prefix}_repeat"] = repeat
-
+    _migrate_v109_fields(migrated)
     plugin["config_version"] = LATEST_CONFIG_VERSION
     return migrated
 
@@ -597,6 +816,7 @@ class Settings(PluginConfigBase):
     display: Display = Field(default_factory=Display)
     ai: AI = Field(default_factory=AI)
     comment: CommentSettings = Field(default_factory=CommentSettings)
+    reply: ReplySettings = Field(default_factory=ReplySettings)
     schedule: Schedule = Field(default_factory=Schedule)
 
     @model_validator(mode="before")

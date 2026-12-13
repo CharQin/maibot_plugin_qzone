@@ -3,9 +3,9 @@
 
 [plugin]                         # 基础设置
 enabled = true                   # 是否启用插件
-config_version = "1.0.8"         # 配置结构版本，请勿手动修改
+config_version = "1.0.9"         # 配置结构版本，请勿手动修改
 admins = []                      # 管理员 QQ 号，允许直接发帖、删帖、查看访客和审核稿件
-review_notify_stream = ""        # 新稿件额外通知到的聊天流；定时发帖/评论需审核时也会推送至此
+review_notify_stream = ""        # 新稿件额外通知到的聊天流；定时发帖/评论/回评需审核时也会推送至此
 
 [connection]                     # 连接设置
 adapter = "snowluma"             # QQ 适配器：snowluma 或 napcat
@@ -19,22 +19,39 @@ cards = false                    # 是否发送图文卡片
 
 [ai]                             # AI 设置
 model = ""                       # AI 模型任务；留空使用宿主默认
-post_prompt = "写一条自然、简短的 QQ 空间说说。"          # 自动写帖提示词（支持 {current_time} / {scene}）
-comment_prompt = "给这条说说写一句自然、贴合内容的评论。"  # 评论提示词
-reply_prompt = "结合说说正文，简短回复指定评论。"          # 回评提示词
+post_prompt = "## 找出一个你感兴趣的主题来写一句吐槽或感慨，注意精简"  # 自动写帖提示词（支持 {current_time} / {scene}）
+comment_prompt = "生成一句简短、直接、贴题、犀利的评论, 不要解释、不做自我描述、不分选项"  # 评论提示词
 history_stream = ""              # 写说说参考的单个聊天流
 history_all_streams = false      # 是否改为参考全部活跃聊天流（手动和定时均生效）
 history_ignore_streams = []      # 写说说时忽略的聊天流（如审核通知群、测试群）
 history_days = 2                 # 聊天记录回溯天数（1～7 天）
 history_count = 0                # 参考消息总条数（0～1000）
-allow_view_tool = false          # 是否允许 AI 主动读取空间说说
+enable_vision_comment = true     # 评论带图说说时优先调用视觉模型看图，失败自动降级纯文本
+vision_model = ""                # 看图模型任务；留空自动优先使用宿主 vlm 任务
+vision_max_images = 3            # 单条说说最多发给视觉模型的图片数（1～9）
+allow_view_tool = false          # 是否允许 AI 主动读取空间说说并记住短编号
+allow_action_tools = false       # 是否允许 AI 主动调用点赞、评论、发帖、删帖工具
+tool_require_review = true       # AI 工具发帖与评论是否先进入管理员审核队列
 
 [comment]                        # 自动评论
+target_scope = "friends_and_groups"  # 目标范围：friends_and_groups / friends_only / groups_only
+user_cooldown_days = 7           # 同一 QQ 号自动查看冷却天数（1～30 天，默认 7 天；手动指令不限制）
+post_pos_min = 1                 # 随机查看说说起始序号（1～50）
+post_pos_max = 5                 # 随机查看说说结束序号（1～50，每次仅随机查看 1 条）
+max_per_run = 1                  # 每次定时评论随机成功评论的人数上限（1～10）
 like_when_comment = true         # 评论时自动点赞
-read_prob_permille = 0           # 随机评论概率（千分率，0～1000）
-read_prob = 0.0                  # 旧版概率，仅用于自动迁移
-watch_streams = []               # 触发评论的聊天流
+read_prob_permille = 0           # 消息触发随机评论概率（千分率，0～1000）
+watch_streams = []               # 触发随机评论的聊天流
 ignore_users = []                # 自动评论忽略名单（QQ 号）
+ignore_groups = []               # 自动评论忽略群聊（群号）
+
+[reply]                          # 回评设置
+reply_prompt = "这条帖子收到了一条评论，请回复此条评论, 不要解释、不做自我描述、不分选项"  # 回评提示词（手动与自动回评共用）
+auto_reply_enabled = false       # 是否定时检查自己近期说说的新评论并自动回评
+auto_reply_require_review = true # 自动回评是否先推送管理员审核
+check_interval_minutes = 30      # 检查新评论间隔（分钟，5～1440）
+check_post_count = 3             # 每次检查自己最近说说条数（1～10）
+ignore_users = []                # 自动回评忽略名单（QQ 号）
 
 [schedule]                       # 定时任务
 timezone = "Asia/Shanghai"       # 任务时区
@@ -43,13 +60,13 @@ publish_require_review = true    # 定时发帖是否先推送管理员审核再
 publish_repeat = "daily"         # daily / weekdays / monday ... sunday
 publish_hour = 20                # 发帖小时（0～23）
 publish_minute = 0               # 发帖分钟（0～59）
-publish_offset_before = 0        # 最多提前秒数（0～3600）
-publish_offset_after = 0         # 最多延后秒数（0～3600）
+publish_jitter_minutes = 0       # 发帖时间随机漂移（±分钟，0～120；0 表示准点）
+publish_base_prob = 100          # 定时发帖基础触发概率（1～100%）
+publish_prob_step = 0            # 未触发时下次递增概率（0～100%，触发后恢复基础概率）
 comment_enabled = false          # 启用定时评论
 comment_require_review = false   # 定时/自动评论是否先推送管理员审核再发送
 comment_repeat = "daily"         # daily / weekdays / monday ... sunday
 comment_hour = 12                # 评论小时（0～23）
 comment_minute = 0               # 评论分钟（0～59）
-publish_cron = ""                # 旧版发帖表达式，仅用于自动迁移
-comment_cron = ""                # 旧版评论表达式，仅用于自动迁移
+comment_jitter_minutes = 0       # 评论时间随机漂移（±分钟，0～120；0 表示准点）
 notify_stream = ""               # 操作通知聊天流；留空不通知

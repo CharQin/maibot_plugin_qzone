@@ -6,6 +6,7 @@ from .api import create_qzone_backend
 from .config import PluginConfig
 from .llm_action import LLMAction
 from .model import Comment, Post
+from .state import AutoCommentState
 
 logger = logging.getLogger(__name__)
 
@@ -13,10 +14,17 @@ logger = logging.getLogger(__name__)
 class QzoneService:
     """Coordinate QQ Space operations across the plugin's entry points."""
 
-    def __init__(self, config: PluginConfig, llm: LLMAction):
+    def __init__(
+        self,
+        config: PluginConfig,
+        llm: LLMAction,
+        *,
+        state: AutoCommentState | None = None,
+    ):
         self.cfg = config
         self.backend = create_qzone_backend(config)
         self.llm = llm
+        self.state = state
         self._recent_comments: dict[tuple[int, str], None] = {}
         self._commenting: set[tuple[int, str]] = set()
 
@@ -138,14 +146,20 @@ class QzoneService:
             if post.reference
             and (uin, post.reference) not in self._recent_comments
             and (uin, post.reference) not in self._commenting
+            and not (self.state and self.state.is_post_commented(post.reference))
             and not self._has_comment_from_uin(post, uin)
         ]
         # Feed previews can omit earlier comments even when the preview is nonempty.
         if not with_detail:
             candidates = await self._fill_post_detail(candidates)
-        return [
-            post for post in candidates if not self._has_comment_from_uin(post, uin)
-        ]
+        result = []
+        for post in candidates:
+            if self._has_comment_from_uin(post, uin):
+                if self.state and post.reference:
+                    await self.state.mark_post_commented(post.reference)
+                continue
+            result.append(post)
+        return result
 
     async def view_visitor(self) -> str:
         """查看访客"""
@@ -192,7 +206,11 @@ class QzoneService:
         key = (uin, post.reference)
         if key in self._commenting or (
             once
-            and (key in self._recent_comments or self._has_comment_from_uin(post, uin))
+            and (
+                key in self._recent_comments
+                or (self.state and self.state.is_post_commented(post.reference))
+                or self._has_comment_from_uin(post, uin)
+            )
         ):
             return None
 
@@ -213,6 +231,8 @@ class QzoneService:
             self._recent_comments[key] = None
             if len(self._recent_comments) > 1024:
                 del self._recent_comments[next(iter(self._recent_comments))]
+            if self.state and post.reference:
+                await self.state.mark_post_commented(post.reference)
             comment_id = resp.data.get("tid")
             comment = Comment(
                 uin=uin,

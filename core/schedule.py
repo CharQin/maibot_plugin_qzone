@@ -157,6 +157,26 @@ class ScheduleRunner:
 
         self.tasks.append(asyncio.create_task(run(), name=name))
 
+    def start_interval(self, interval_minutes: int, timezone: str, callback, name: str):
+        minutes = max(1, int(interval_minutes or 0))
+        try:
+            zone = ZoneInfo(timezone)
+        except (ValueError, KeyError):
+            zone = ZoneInfo("Asia/Shanghai")
+
+        async def run():
+            while True:
+                now = datetime.now(zone)
+                target = now + timedelta(minutes=minutes)
+                self.next_runs[name] = target.strftime("%m-%d %H:%M")
+                await asyncio.sleep(minutes * 60)
+                try:
+                    await callback()
+                except Exception as exc:  # noqa: BLE001 - task boundary
+                    self.logger.warning("%s失败：%s", name, safe_error_text(exc))
+
+        self.tasks.append(asyncio.create_task(run(), name=name))
+
     async def stop(self):
         for task in self.tasks:
             task.cancel()

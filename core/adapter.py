@@ -34,7 +34,7 @@ class AdapterClient:
         error = str(response.get("error") or "")
         return any(marker in error for marker in _API_RESOLUTION_ERRORS)
 
-    async def call_action(self, action: str, **params: Any) -> dict:
+    async def _call_raw(self, action: str, **params: Any) -> Any:
         resolution_errors: list[str] = []
         for api_name in self._candidate_api_names():
             try:
@@ -54,7 +54,7 @@ class AdapterClient:
                 continue
 
             self._resolved_api_name = api_name
-            return self._parse_response(response, action)
+            return self._extract_data(response, action)
 
         detail = resolution_errors[-1] if resolution_errors else "未找到适配器操作 API"
         raise RuntimeError(
@@ -62,7 +62,29 @@ class AdapterClient:
             f"（{detail}）"
         ) from None
 
-    def _parse_response(self, response: Any, action: str) -> dict:
+    async def call_action(self, action: str, **params: Any) -> dict:
+        data = await self._call_raw(action, **params)
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            raise RuntimeError(f"OneBot 动作 {action} 返回格式异常")  # noqa: TRY004
+        return data
+
+    async def call_action_list(self, action: str, **params: Any) -> list[dict]:
+        data = await self._call_raw(action, **params)
+        if data is None:
+            return []
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            for key in ("data", "list", "items", "friends", "groups", "members"):
+                nested = data.get(key)
+                if isinstance(nested, list):
+                    return [item for item in nested if isinstance(item, dict)]
+            return []
+        raise RuntimeError(f"OneBot 动作 {action} 返回格式异常")
+
+    def _extract_data(self, response: Any, action: str) -> Any:
         if not isinstance(response, dict) or response.get("success") is False:
             raise RuntimeError(
                 f"{self.adapter} 接口 {action} 不可用，请检查适配器、连接和 API 授权"
@@ -72,9 +94,4 @@ class AdapterClient:
             raise RuntimeError(
                 f"OneBot 动作 {action} 失败（返回码 {code}），请确认对端支持此动作"
             )
-        data = response.get("data")
-        if data is None:
-            return {}
-        if not isinstance(data, dict):
-            raise RuntimeError(f"OneBot 动作 {action} 返回格式异常")  # noqa: TRY004
-        return data
+        return response.get("data")

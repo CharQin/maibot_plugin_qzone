@@ -45,7 +45,7 @@
         },
         {
           "type": "grid",
-          "columns": 2,
+          "columns": 3,
           "children": [
             {
               "type": "stat",
@@ -53,6 +53,14 @@
               "value": {
                 "source": "status",
                 "field": "pending_reviews"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "定时发帖当前概率",
+              "value": {
+                "source": "status",
+                "field": "publish_prob_status"
               }
             },
             {

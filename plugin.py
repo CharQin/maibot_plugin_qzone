@@ -6,7 +6,6 @@ import random
 import sys
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
 from zoneinfo import ZoneInfo
 
 # Non-runtime dependencies shipped in the ZIP; host packages keep precedence.
@@ -31,13 +30,25 @@ from .core.messages import (
 )
 from .core.model import Comment, Post
 from .core.post_selections import PostSelections
+from .core.renderer.resource_fetcher import ResourceFetcher
 from .core.review import ReviewItem, ReviewStore
 from .core.schedule import ScheduleRunner, build_schedule_expression
 from .core.service import QzoneService
+from .core.state import AutoCommentState
 
 PLUGIN_ID = "local.maibot-qzone"
-_NO_PERM_COOLDOWN_SECONDS = 6 * 3600
 _SELF_QQ_ALIASES = {"self", "me", "bot", "自己", "我", "本人", "我的"}
+_PERM_ERROR_MARKERS = (
+    "无权限",
+    "私密",
+    "不可见",
+    "拒绝访问",
+    "受限",
+    "forbidden",
+    "permission",
+    "空响应",
+    "403",
+)
 
 REVIEW_ADMIN_COMMANDS = {
     "审核列表",
@@ -59,13 +70,18 @@ HELP = (
     "麦麦QQ空间｜从 1 开始编号\n"
     "看说说 / 赞说说 [@QQ号] [序号或范围]\n"
     "写说说 [主题]：AI 结合近期聊天生成后提交管理员审核\n"
-    "评说说 / 读说说 [@QQ号] [序号]：生成评论后提交管理员审核\n"
+    "评说说 / 读说说 [@QQ号] [序号或范围/随机]：生成评论后提交管理员审核\n"
     "回评 [短编号] [评论索引]：生成回复后提交管理员审核\n"
     "撤稿 <编号>：撤回自己尚未审核的稿件\n"
     "管理员：审核列表、查看稿件 <编号>、过稿 <编号>、拒稿 <编号> [理由]、改稿 <编号> <新内容>、重写 <编号> [补充要求]\n"
     "管理员还可直接发说说、删说说和查看访客。\n"
     "短编号取自你在本会话最近一次看帖或发帖，15 分钟内有效。"
 )
+
+
+def _is_permission_error(message: str) -> bool:
+    lower = str(message or "").lower()
+    return any(marker in lower for marker in _PERM_ERROR_MARKERS)
 
 
 class QzonePlugin(MaiBotPlugin):
@@ -78,15 +94,16 @@ class QzonePlugin(MaiBotPlugin):
         self._review_lock = asyncio.Lock()
         self._publish_lock = asyncio.Lock()
         self._auto_comment_lock = asyncio.Lock()
+        self._auto_reply_lock = asyncio.Lock()
         self.service = None
         self.jobs = None
         self.renderer = None
         self.selections = PostSelections()
         self.incoming = IncomingImages()
         self.reviews = None
+        self.state = None
         self.auto_task = None
         self.available_models: list[str] = []
-        self._no_perm_users: dict[str, float] = {}
         self._stream_names: dict[str, str] = {}
 
     async def _load_available_models(self) -> None:
@@ -117,9 +134,19 @@ class QzonePlugin(MaiBotPlugin):
         self.reviews = ReviewStore(self.ctx.paths.data_dir / "review")
         if self.reviews.load_error:
             self.ctx.logger.warning(self.reviews.load_error)
+        self.state = AutoCommentState(self.ctx.paths.data_dir / "auto_comment_state.json")
+        self.fetcher = ResourceFetcher(self.runtime)
         self.service = QzoneService(
             self.runtime,
-            LLMAction(self.ctx, cfg.ai, timezone_name=cfg.schedule.timezone),
+            LLMAction(
+                self.ctx,
+                cfg.ai,
+                timezone_name=cfg.schedule.timezone,
+                reply_prompt=cfg.reply.reply_prompt,
+                fetcher=self.fetcher,
+                available_models=self.available_models,
+            ),
+            state=self.state,
         )
         self.jobs = ScheduleRunner(
             self.ctx.logger,
@@ -145,23 +172,42 @@ class QzonePlugin(MaiBotPlugin):
             if cfg.schedule.comment_enabled
             else ""
         )
-        for expr, job, name, offset_before, offset_after in (
+        jitter_sec = max(0, int(cfg.schedule.publish_jitter_minutes or 0)) * 60
+        offset_before = jitter_sec or int(cfg.schedule.publish_offset_before or 0)
+        offset_after = jitter_sec or int(cfg.schedule.publish_offset_after or 0)
+        comment_jitter_sec = max(0, int(cfg.schedule.comment_jitter_minutes or 0)) * 60
+
+        for expr, job, name, before_sec, after_sec in (
             (
                 publish_expression,
                 self._scheduled_publish,
                 "空间定时发帖",
-                cfg.schedule.publish_offset_before,
-                cfg.schedule.publish_offset_after,
+                offset_before,
+                offset_after,
             ),
-            (comment_expression, self._scheduled_comment, "空间定时评论", 0, 0),
+            (
+                comment_expression,
+                self._scheduled_comment,
+                "空间定时评论",
+                comment_jitter_sec,
+                comment_jitter_sec,
+            ),
         ):
             self.jobs.start(
                 expr,
                 cfg.schedule.timezone,
                 job,
                 name,
-                offset_before=offset_before,
-                offset_after=offset_after,
+                offset_before=before_sec,
+                offset_after=after_sec,
+            )
+
+        if cfg.reply.auto_reply_enabled:
+            self.jobs.start_interval(
+                cfg.reply.check_interval_minutes,
+                cfg.schedule.timezone,
+                self._scheduled_auto_reply,
+                "空间自动回评",
             )
 
     async def _unload_locked(self) -> None:
@@ -174,9 +220,10 @@ class QzonePlugin(MaiBotPlugin):
             await self.service.close()
         self.service = self.jobs = self.renderer = self.auto_task = None
         self.reviews = None
+        self.state = None
+        self.fetcher = None
         self.selections = PostSelections()
         self.incoming = IncomingImages()
-        self._no_perm_users.clear()
         self._stream_names.clear()
 
     async def on_load(self):
@@ -194,29 +241,36 @@ class QzonePlugin(MaiBotPlugin):
                 await self._load_locked()
 
     def get_webui_config_schema(self, **kwargs):
-        """使用 on_load 缓存的宿主模型列表生成模型下拉框。"""
+        """使用 on_load 缓存的宿主模型列表生成模型下拉框（含看图模型）。"""
         schema = super().get_webui_config_schema(**kwargs)
         if not self.available_models:
             return schema
-        field = schema.get("sections", {}).get("ai", {}).get("fields", {}).get("model")
-        if not isinstance(field, dict):
+        ai_fields = schema.get("sections", {}).get("ai", {}).get("fields", {})
+        if not isinstance(ai_fields, dict):
             return schema
-        current = ""
-        if self._plugin_config_instance is not None:
-            current = str(self.config.ai.model or "").strip()
-        choices = [HOST_DEFAULT_MODEL]
-        choices.extend(self.available_models)
-        if current and current not in choices:
-            choices.append(current)
-        field["ui_type"] = "select"
-        field["choices"] = choices
-        field["multiple"] = False
-        field["i18n"] = {
-            "zh-CN": {
-                f"choice:{HOST_DEFAULT_MODEL}": "宿主默认模型",
-                **{f"choice:{model}": model for model in self.available_models},
+        for field_name, default_label in (
+            ("model", "宿主默认模型"),
+            ("vision_model", "自动选择（优先 vlm）"),
+        ):
+            field = ai_fields.get(field_name)
+            if not isinstance(field, dict):
+                continue
+            current = ""
+            if self._plugin_config_instance is not None:
+                current = str(getattr(self.config.ai, field_name, "") or "").strip()
+            choices = [HOST_DEFAULT_MODEL]
+            choices.extend(self.available_models)
+            if current and current not in choices:
+                choices.append(current)
+            field["ui_type"] = "select"
+            field["choices"] = choices
+            field["multiple"] = False
+            field["i18n"] = {
+                "zh-CN": {
+                    f"choice:{HOST_DEFAULT_MODEL}": default_label,
+                    **{f"choice:{model}": model for model in self.available_models},
+                }
             }
-        }
         return schema
 
     def _format_time(self, timestamp: int) -> str:
@@ -548,6 +602,11 @@ class QzonePlugin(MaiBotPlugin):
                     "审核结果通知发送失败：%s", type(exc).__name__
                 )
 
+    def _comment_pos_bounds(self) -> tuple[int, int]:
+        pos_min = max(1, int(self.config.comment.post_pos_min or 1))
+        pos_max = max(pos_min, int(self.config.comment.post_pos_max or pos_min))
+        return pos_min, pos_max
+
     async def _queue_publish(self, args, scope, message):
         stream = scope[1]
         images = await self.incoming.collect(self.ctx, message, stream)
@@ -567,17 +626,50 @@ class QzonePlugin(MaiBotPlugin):
         await self._announce_review(item, stream)
 
     async def _queue_comments(self, args, scope, message):
+        """手动指令触发评说说：不受一周单人冷却限制，支持指定具体序号或“随机”。"""
         stream = scope[1]
-        target, pos, count = feed_args(args, 1)
-        posts = await self.service.query_feeds(
-            target_id=target,
-            pos=pos,
-            num=count,
-            with_detail=True,
-            no_self=True,
-            no_commented=True,
-            lookahead=0,
-        )
+        raw_args = str(args or "").strip()
+        parts = raw_args.split()
+        is_random = bool(parts and parts[-1] == "随机")
+        if is_random:
+            target_part = " ".join(parts[:-1]).strip()
+            target, _, _ = feed_args(target_part, 1)
+            pos_min, pos_max = self._comment_pos_bounds()
+            pool = await self.service.query_feeds(
+                target_id=target,
+                pos=pos_min - 1,
+                num=pos_max - pos_min + 1,
+                with_detail=False,
+                no_self=True,
+                no_commented=False,
+                lookahead=0,
+            )
+            candidates = [
+                p
+                for p in pool
+                if p.reference
+                and not (self.state and self.state.is_post_commented(p.reference))
+            ]
+            if not candidates:
+                return "所选范围没有可提交评论的说说"
+            picked = await self.service.get_post_detail(random.choice(candidates))
+            uin = await self.service.get_uin()
+            if self.service._has_comment_from_uin(picked, uin):
+                if self.state and picked.reference:
+                    await self.state.mark_post_commented(picked.reference)
+                return "随机抽到的说说已经评论过了，请重试或指定序号"
+            posts = [picked]
+        else:
+            target, pos, count = feed_args(raw_args, 1)
+            posts = await self.service.query_feeds(
+                target_id=target,
+                pos=pos,
+                num=count,
+                with_detail=True,
+                no_self=True,
+                no_commented=True,
+                lookahead=0,
+            )
         if not posts:
             return "所选范围没有可提交评论的说说"
         for post in posts:
@@ -768,6 +860,10 @@ class QzonePlugin(MaiBotPlugin):
                         content=item.content,
                         umo=item.stream_id,
                     )
+                    if self.state and post.reference:
+                        await self.state.mark_comment_replied(
+                            post.reference, target_comment.tid
+                        )
                     text = f"已通过稿件#{item.id}并回复 {target_comment.nickname}：{reply.content}"
                     await self.reviews.mark(item, "approved")
             except Exception as exc:
@@ -896,9 +992,27 @@ class QzonePlugin(MaiBotPlugin):
                     path.unlink(missing_ok=True)
         await self.ctx.send.text(f"{label}\n{post.to_str()[:3500]}", stream)
 
+    async def _resolve_tool_scope(
+        self, platform: str, stream_id: str, user_id: str
+    ) -> tuple[str, str, str]:
+        if not self.service or platform != "qq" or not stream_id:
+            raise ValueError("当前会话不可用空间工具")
+        streams = await self._get_streams_list()
+        route = next(
+            (
+                s
+                for s in streams
+                if (s.get("stream_id") or s.get("session_id")) == stream_id
+            ),
+            {},
+        )
+        account_id = str(route.get("account_id") or "")
+        await self._assert_account(account_id)
+        return (account_id, stream_id, str(user_id or "ai_tool"))
+
     @Tool(
         "qzone_view",
-        description="按用户请求读取 QQ 空间近期说说，不执行写操作。查自己的空间可传 self，查好友动态留空。",
+        description="读取 QQ 空间说说并返回可用于后续评论/点赞/删除的短编号。查自己的空间可传 self，查好友动态留空。",
         platforms=["qq"],
         parameters=[
             ToolParameterInfo(
@@ -908,14 +1022,43 @@ class QzonePlugin(MaiBotPlugin):
                 required=False,
             ),
             ToolParameterInfo(
+                name="pos",
+                param_type=ToolParamType.INTEGER,
+                description="从 0 开始的查询起点，0 表示最新一条",
+                required=False,
+            ),
+            ToolParameterInfo(
                 name="count",
                 param_type=ToolParamType.INTEGER,
                 description="读取条数（1～5，默认 1）",
                 required=False,
             ),
+            ToolParameterInfo(
+                name="selection",
+                param_type=ToolParamType.INTEGER,
+                description="可选：直接定位本会话最近查看或发布的短编号（从 1 开始）",
+                required=False,
+            ),
+            ToolParameterInfo(
+                name="like",
+                param_type=ToolParamType.BOOLEAN,
+                description="是否顺带点赞（仅允许对单条明确选定的说说点赞，需开启主动操作工具）",
+                required=False,
+            ),
         ],
     )
-    async def view_tool(self, qq="", count=1, platform="", stream_id="", **kwargs):
+    async def view_tool(
+        self,
+        qq="",
+        pos=0,
+        count=1,
+        selection=0,
+        like=False,
+        platform="",
+        stream_id="",
+        user_id="",
+        **kwargs,
+    ):
         if (
             not self.service
             or not self.config.ai.allow_view_tool
@@ -924,42 +1067,251 @@ class QzonePlugin(MaiBotPlugin):
         ):
             return {"content": "此会话未启用空间查询工具"}
 
-        raw_qq = str(qq or "").strip().lstrip("@").strip()
-        try:
-            num = max(1, min(5, int(count or 1)))
-        except (TypeError, ValueError):
-            num = 1
+        want_like = bool(like)
+        if want_like and not self.config.ai.allow_action_tools:
+            return {"content": "此会话未启用空间主动操作工具，无法点赞"}
 
         try:
-            streams = await self._get_streams_list()
-            route = next(
-                (
-                    s
-                    for s in streams
-                    if (s.get("stream_id") or s.get("session_id")) == stream_id
-                ),
-                {},
-            )
-            await self._assert_account(str(route.get("account_id") or ""))
-            if raw_qq.lower() in _SELF_QQ_ALIASES:
-                target_id = str(await self.service.get_uin())
-            elif raw_qq:
-                if not QQ.fullmatch(raw_qq):
-                    return {"content": "QQ 号无效"}
-                target_id = raw_qq
+            scope = await self._resolve_tool_scope(platform, stream_id, user_id)
+            sel = int(selection or 0)
+            if sel > 0:
+                posts = [
+                    await self.service.get_post_detail(
+                        self.selections.resolve(scope, sel)
+                    )
+                ]
+                first_number = sel
             else:
-                target_id = None
+                raw_qq = str(qq or "").strip().lstrip("@").strip()
+                try:
+                    start_pos = max(0, int(pos or 0))
+                except (TypeError, ValueError):
+                    return {"content": "pos 必须是非负整数"}
+                try:
+                    num = max(1, min(5, int(count or 1)))
+                except (TypeError, ValueError):
+                    num = 1
+                if want_like and num != 1:
+                    return {"content": "请先查看说说，再通过短编号或单条查询点赞"}
 
-            posts = await self.service.query_feeds(
-                target_id=target_id, num=num, with_detail=True
-            )
-            if not posts:
-                return {"content": "没有可见说说"}
-            text = "\n\n".join(post.to_str() for post in posts)
-            return {"content": text[:3500]}
+                if raw_qq.lower() in _SELF_QQ_ALIASES:
+                    target_id = str(await self.service.get_uin())
+                elif raw_qq:
+                    if not QQ.fullmatch(raw_qq):
+                        return {"content": "QQ 号无效"}
+                    target_id = raw_qq
+                else:
+                    target_id = None
+
+                posts = await self.service.query_feeds(
+                    target_id=target_id,
+                    pos=start_pos,
+                    num=num,
+                    with_detail=True,
+                )
+                if not posts:
+                    return {"content": "没有可见说说"}
+                self.selections.remember(scope, posts)
+                first_number = 1
+
+            liked_note = ""
+            if want_like:
+                await self.service.like_post(posts[0])
+                liked_note = "（已点赞）"
+
+            blocks = [
+                f"【短编号 {idx}】{liked_note if idx == first_number else ''}\n{post.to_str()}"
+                for idx, post in enumerate(posts, first_number)
+            ]
+            return {"content": "\n\n".join(blocks)[:3500]}
+        except (ValueError, RuntimeError) as exc:
+            return {"content": f"空间查询失败：{exc}"}
         except Exception as exc:  # noqa: BLE001 - plugin boundary
             self.ctx.logger.warning("空间查询工具失败：%s", safe_error_text(exc))
             return {"content": "空间查询失败，请检查适配器和访问权限"}
+
+    @Tool(
+        "qzone_comment",
+        description="对指定短编号的 QQ 空间说说发表一级评论（先用 qzone_view 获取短编号）。",
+        platforms=["qq"],
+        parameters=[
+            ToolParameterInfo(
+                name="selection",
+                param_type=ToolParamType.INTEGER,
+                description="本会话最近查看或发布的说说短编号（从 1 开始）",
+                required=True,
+            ),
+            ToolParameterInfo(
+                name="comment_text",
+                param_type=ToolParamType.STRING,
+                description="评论正文；留空时由插件结合说说图文自动生成",
+                required=False,
+            ),
+        ],
+    )
+    async def comment_tool(
+        self,
+        selection=1,
+        comment_text="",
+        platform="",
+        stream_id="",
+        user_id="",
+        **kwargs,
+    ):
+        if (
+            not self.service
+            or not self.config.ai.allow_action_tools
+            or platform != "qq"
+            or not stream_id
+        ):
+            return {"content": "此会话未启用空间主动操作工具"}
+        try:
+            scope = await self._resolve_tool_scope(platform, stream_id, user_id)
+            post = await self.service.get_post_detail(
+                self.selections.resolve(scope, selection)
+            )
+            manual_text = str(comment_text or "").strip()
+            if self.config.ai.tool_require_review:
+                existing = self.reviews.find_pending_target(
+                    kind="comment", post_reference=post.reference
+                )
+                if existing:
+                    return {
+                        "content": f"该说说已有待审核评论（稿件#{existing.id}）：{existing.content}"
+                    }
+                content = manual_text or await self.service.llm.generate_comment(
+                    post, umo=stream_id
+                )
+                async with self._review_lock:
+                    item = await self.reviews.add(
+                        kind="comment",
+                        requester_id=str(user_id or "ai_tool"),
+                        requester_name=f"AI工具({user_id or '麦麦'})",
+                        stream_id=stream_id,
+                        content=content,
+                        post=post.model_dump(mode="json"),
+                    )
+                await self._announce_review(item, stream_id)
+                return {
+                    "content": f"评论已提交管理员审核（稿件#{item.id}）：{content}"
+                }
+
+            result = await self.service.comment_post(
+                post,
+                content=manual_text or None,
+                umo=stream_id,
+                once=False,
+                like=False,
+            )
+            if result is None:
+                return {"content": "该说说已有评论正在发送"}
+            return {"content": f"已评论短编号 {selection}：{result[0].content}"}
+        except (ValueError, RuntimeError) as exc:
+            return {"content": f"评论说说失败：{exc}"}
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            self.ctx.logger.warning("空间评论工具失败：%s", safe_error_text(exc))
+            return {"content": "评论说说失败，请检查适配器和访问权限"}
+
+    @Tool(
+        "qzone_publish",
+        description="发布一条 QQ 空间说说（开启审核时提交管理员审核，关闭审核时仅限管理员直接发布）。",
+        platforms=["qq"],
+        parameters=[
+            ToolParameterInfo(
+                name="text",
+                param_type=ToolParamType.STRING,
+                description="要发布的说说正文内容",
+                required=True,
+            ),
+        ],
+    )
+    async def publish_tool(
+        self,
+        text="",
+        platform="",
+        stream_id="",
+        user_id="",
+        **kwargs,
+    ):
+        if (
+            not self.service
+            or not self.config.ai.allow_action_tools
+            or platform != "qq"
+            or not stream_id
+        ):
+            return {"content": "此会话未启用空间主动操作工具"}
+        body = str(text or "").strip()
+        if not body:
+            return {"content": "请提供说说正文"}
+        try:
+            scope = await self._resolve_tool_scope(platform, stream_id, user_id)
+            if self.config.ai.tool_require_review:
+                async with self._review_lock:
+                    item = await self.reviews.add(
+                        kind="publish",
+                        requester_id=str(user_id or "ai_tool"),
+                        requester_name=f"AI工具({user_id or '麦麦'})",
+                        stream_id=stream_id,
+                        content=body,
+                        topic="AI对话发帖",
+                    )
+                await self._announce_review(item, stream_id)
+                return {
+                    "content": f"说说已提交管理员审核（稿件#{item.id}），管理员过稿后将自动发布。"
+                }
+
+            if str(user_id) not in self.config.plugin.admins:
+                return {"content": "仅限空间管理员直接通过 AI 工具发说说"}
+            post = await self.service.publish_post(text=body)
+            self.selections.remember(scope, [post])
+            return {"content": f"已发布说说（短编号 1）：{post.text}"}
+        except (ValueError, RuntimeError) as exc:
+            return {"content": f"发布说说失败：{exc}"}
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            self.ctx.logger.warning("空间发帖工具失败：%s", safe_error_text(exc))
+            return {"content": "发布说说失败，请检查适配器和访问权限"}
+
+    @Tool(
+        "qzone_delete",
+        description="删除机器人发布的一条 QQ 空间说说（仅限管理员，使用短编号）。",
+        platforms=["qq"],
+        parameters=[
+            ToolParameterInfo(
+                name="selection",
+                param_type=ToolParamType.INTEGER,
+                description="要删除的说说短编号（从 1 开始，来自 qzone_view 或 qzone_publish）",
+                required=True,
+            ),
+        ],
+    )
+    async def delete_tool(
+        self,
+        selection=1,
+        platform="",
+        stream_id="",
+        user_id="",
+        **kwargs,
+    ):
+        if (
+            not self.service
+            or not self.config.ai.allow_action_tools
+            or platform != "qq"
+            or not stream_id
+        ):
+            return {"content": "此会话未启用空间主动操作工具"}
+        if str(user_id) not in self.config.plugin.admins:
+            return {"content": "仅限空间管理员可删除说说"}
+        try:
+            scope = await self._resolve_tool_scope(platform, stream_id, user_id)
+            post = self.selections.resolve(scope, selection)
+            await self.service.delete_post(post)
+            self.selections.discard(post)
+            return {"content": f"已删除短编号 {selection} 的说说"}
+        except (ValueError, RuntimeError) as exc:
+            return {"content": f"删除说说失败：{exc}"}
+        except Exception as exc:  # noqa: BLE001 - plugin boundary
+            self.ctx.logger.warning("空间删帖工具失败：%s", safe_error_text(exc))
+            return {"content": "删除说说失败，请检查适配器和访问权限"}
 
     async def _notify(self, text):
         stream = self.config.schedule.notify_stream
@@ -975,6 +1327,35 @@ class QzonePlugin(MaiBotPlugin):
             return
         try:
             async with self._publish_lock:
+                base_prob = int(self.config.schedule.publish_base_prob or 100)
+                step_prob = int(self.config.schedule.publish_prob_step or 0)
+                effective_prob = (
+                    self.state.effective_publish_prob(base_prob, step_prob)
+                    if self.state
+                    else max(1, min(100, base_prob))
+                )
+                if effective_prob < 100:
+                    roll = random.randint(1, 100)
+                    if roll > effective_prob:
+                        misses = (
+                            await self.state.record_publish_miss()
+                            if self.state
+                            else 0
+                        )
+                        next_prob = (
+                            self.state.effective_publish_prob(base_prob, step_prob)
+                            if self.state
+                            else effective_prob
+                        )
+                        self.ctx.logger.info(
+                            "定时发帖本次未触发（判定 %s > %s%%），已连续跳过 %s 次，下次概率提升至 %s%%",
+                            roll,
+                            effective_prob,
+                            misses,
+                            next_prob,
+                        )
+                        return
+
                 if self.config.schedule.publish_require_review:
                     text = await self.service.llm.generate_post(topic=None, umo=None)
                     if not text or not text.strip():
@@ -989,6 +1370,8 @@ class QzonePlugin(MaiBotPlugin):
                             content=text,
                             topic="定时发帖",
                         )
+                    if self.state:
+                        await self.state.reset_publish_miss()
                     if notify_stream:
                         await self._send_review_preview(
                             item, notify_stream, "定时说说待审核"
@@ -1000,75 +1383,275 @@ class QzonePlugin(MaiBotPlugin):
                         )
                 else:
                     post = await self.service.generate_and_publish()
+                    if self.state:
+                        await self.state.reset_publish_miss()
                     await self._notify("定时说说已发布：" + post.text)
         except Exception as exc:  # noqa: BLE001 - plugin boundary
             reason = safe_error_text(exc)
             self.ctx.logger.warning("空间定时发帖失败：%s", reason)
             await self._notify("定时说说发布失败：" + reason)
 
-    async def _auto_comment(self, target=None, stream=None, *, source: str = "auto"):
-        posts = await self.service.query_feeds(
-            target_id=target,
-            num=1 if target else 5,
-            no_self=True,
-            no_commented=True,
-            lookahead=0 if target else 4,
-        )
-        commented = 0
-        failures = []
+    async def _collect_auto_comment_candidates(self, self_uin: int) -> list[str] | None:
+        """收集好友及所有群成员作为随机自动评论候选池；若协议端不支持则返回 None 以便回退动态流。"""
+        scope = str(self.config.comment.target_scope or "friends_and_groups")
+        ignore_users = {str(u).strip() for u in self.config.comment.ignore_users if str(u).strip()}
+        ignore_groups = {str(g).strip() for g in self.config.comment.ignore_groups if str(g).strip()}
+        cooldown_days = int(self.config.comment.user_cooldown_days or 7)
+        self_str = str(self_uin)
+
+        discovered: set[str] = set()
+        any_source_succeeded = False
+
+        if scope in ("friends_and_groups", "friends_only"):
+            try:
+                friends = await self.runtime.client.call_action_list("get_friend_list")
+                any_source_succeeded = True
+                for item in friends:
+                    uid = str(item.get("user_id") or "").strip()
+                    if QQ.fullmatch(uid):
+                        discovered.add(uid)
+            except Exception as exc:  # noqa: BLE001 - optional OneBot list
+                self.ctx.logger.debug("获取好友列表失败：%s", safe_error_text(exc))
+
+        if scope in ("friends_and_groups", "groups_only"):
+            try:
+                groups = await self.runtime.client.call_action_list("get_group_list")
+                any_source_succeeded = True
+                group_ids = [
+                    str(g.get("group_id") or "").strip()
+                    for g in groups
+                    if str(g.get("group_id") or "").strip()
+                    and str(g.get("group_id") or "").strip() not in ignore_groups
+                ]
+                sem = asyncio.Semaphore(6)
+
+                async def fetch_members(gid: str) -> list[str]:
+                    async with sem:
+                        try:
+                            gid_param = int(gid) if gid.isdigit() else gid
+                            members = await self.runtime.client.call_action_list(
+                                "get_group_member_list", group_id=gid_param
+                            )
+                        except Exception:  # noqa: BLE001 - skip failed group
+                            return []
+                        return [
+                            str(m.get("user_id") or "").strip()
+                            for m in members
+                            if QQ.fullmatch(str(m.get("user_id") or "").strip())
+                        ]
+
+                member_lists = await asyncio.gather(
+                    *(fetch_members(gid) for gid in group_ids)
+                )
+                for member_ids in member_lists:
+                    discovered.update(member_ids)
+            except Exception as exc:  # noqa: BLE001 - optional OneBot list
+                self.ctx.logger.debug("获取群成员列表失败：%s", safe_error_text(exc))
+
+        if not any_source_succeeded:
+            return None
+
+        candidates = [
+            uid
+            for uid in discovered
+            if uid != self_str
+            and uid not in ignore_users
+            and not (
+                self.state
+                and self.state.is_user_in_cooldown(uid, cooldown_days=cooldown_days)
+            )
+        ]
+        random.shuffle(candidates)
+        return candidates
+
+    async def _submit_auto_comment_post(
+        self, post: Post, *, stream=None, source: str = "auto"
+    ) -> bool:
+        """执行单条说说的自动评论（直发或进入审核队列）。"""
+        label = post.name or str(post.uin)
         require_review = bool(self.config.schedule.comment_require_review)
         notify_stream = self._review_notify_target()
         requester_name = "定时评论" if source == "schedule" else "自动评论"
 
-        for post in posts:
-            label = post.name or str(post.uin)
-            if str(post.uin) in self.config.comment.ignore_users:
-                continue
-            try:
-                if require_review:
-                    if self.reviews.find_pending_target(
-                        kind="comment", post_reference=post.reference
-                    ):
-                        continue
-                    content = await self.service.llm.generate_comment(post, umo=stream)
-                    async with self._review_lock:
-                        if self.reviews.find_pending_target(
-                            kind="comment", post_reference=post.reference
-                        ):
-                            continue
-                        item = await self.reviews.add(
-                            kind="comment",
-                            requester_id=source,
-                            requester_name=requester_name,
-                            stream_id=notify_stream,
-                            content=content,
-                            post=post.model_dump(mode="json"),
-                        )
+        if require_review:
+            if self.reviews.find_pending_target(
+                kind="comment", post_reference=post.reference
+            ):
+                return False
+            content = await self.service.llm.generate_comment(post, umo=stream)
+            async with self._review_lock:
+                if self.reviews.find_pending_target(
+                    kind="comment", post_reference=post.reference
+                ):
+                    return False
+                item = await self.reviews.add(
+                    kind="comment",
+                    requester_id=source,
+                    requester_name=requester_name,
+                    stream_id=notify_stream,
+                    content=content,
+                    post=post.model_dump(mode="json"),
+                )
+            if notify_stream:
+                await self._send_review_preview(
+                    item, notify_stream, f"{requester_name}待审核"
+                )
+            else:
+                self.ctx.logger.warning(
+                    "%s已加入审核队列（稿件#%s），但未配置审核通知聊天流",
+                    requester_name,
+                    item.id,
+                )
+            return True
+
+        result = await self.service.comment_post(post, once=True, umo=stream)
+        if result:
+            await self._notify(f"已自动评论 {label} 的说说：{result[0].content}")
+            return True
+        return False
+
+    async def _auto_comment_user(
+        self, target_id: str, *, stream=None, source: str = "auto"
+    ) -> tuple[str, str]:
+        """自动随机查看指定用户的 1 条说说并评论，严格遵守单人冷却、无权限静默跳过与已评防重。"""
+        cooldown_days = int(self.config.comment.user_cooldown_days or 7)
+        if self.state and self.state.is_user_in_cooldown(
+            target_id, cooldown_days=cooldown_days
+        ):
+            return "skip_cooldown", ""
+
+        pos_min, pos_max = self._comment_pos_bounds()
+        self_uin = await self.service.get_uin()
+
+        try:
+            posts = await self.service.backend.list_posts(target_id, 0, pos_max)
+        except Exception as exc:  # noqa: BLE001 - isolate per-user error
+            reason = safe_error_text(exc)
+            if _is_permission_error(reason):
+                if self.state:
+                    await self.state.mark_no_perm(target_id)
+                self.ctx.logger.info("自动评论跳过无权限空间：QQ %s", target_id)
+                return "skip_no_perm", ""
+            return "error", f"{target_id}：{reason}"
+
+        # 已成功访问过该用户空间，记录冷却（默认 7 天内不再自动查看该用户）。
+        if self.state:
+            await self.state.mark_visited(target_id)
+
+        window = posts[pos_min - 1 : pos_max]
+        candidates = [
+            post
+            for post in window
+            if post.reference
+            and post.uin != self_uin
+            and not (self.state and self.state.is_post_commented(post.reference))
+            and not self.reviews.find_pending_target(
+                kind="comment", post_reference=post.reference
+            )
+        ]
+        if not candidates:
+            return "skip_empty", ""
+
+        # 每次只随机查看并处理 1 条说说。
+        picked = random.choice(candidates)
+        try:
+            detail = await self.service.get_post_detail(picked)
+        except Exception as exc:  # noqa: BLE001 - isolate per-user error
+            reason = safe_error_text(exc)
+            if _is_permission_error(reason):
+                if self.state:
+                    await self.state.mark_no_perm(target_id)
+                self.ctx.logger.info("自动评论跳过无权限说说：QQ %s", target_id)
+                return "skip_no_perm", ""
+            return "error", f"{picked.name or target_id}：{reason}"
+
+        if self.service._has_comment_from_uin(detail, self_uin):
+            if self.state and detail.reference:
+                await self.state.mark_post_commented(detail.reference)
+            return "skip_empty", ""
+
+        try:
+            acted = await self._submit_auto_comment_post(
+                detail, stream=stream, source=source
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate per-user error
+            reason = safe_error_text(exc)
+            label = detail.name or str(detail.uin)
+            self.ctx.logger.warning("自动评论 %s 失败：%s", label, reason)
+            return "error", f"{label}：{reason}"
+        return ("commented", detail.name or target_id) if acted else ("skip_empty", "")
+
+    async def _auto_comment(self, target=None, stream=None, *, source: str = "auto"):
+        if target:
+            status, detail = await self._auto_comment_user(
+                str(target), stream=stream, source=source
+            )
+            if status == "commented":
+                return 1, []
+            if status == "error" and detail:
+                return 0, [detail]
+            return 0, []
+
+        self_uin = await self.service.get_uin()
+        max_per_run = max(1, int(self.config.comment.max_per_run or 1))
+        candidates = await self._collect_auto_comment_candidates(self_uin)
+
+        if candidates is not None:
+            commented = 0
+            failures = []
+            max_attempts = max(20, max_per_run * 15)
+            for uid in candidates[:max_attempts]:
+                if commented >= max_per_run:
+                    break
+                status, detail = await self._auto_comment_user(
+                    uid, stream=stream, source=source
+                )
+                if status == "commented":
                     commented += 1
-                    if notify_stream:
-                        await self._send_review_preview(
-                            item, notify_stream, f"{requester_name}待审核"
-                        )
-                    else:
-                        self.ctx.logger.warning(
-                            "%s已加入审核队列（稿件#%s），但未配置审核通知聊天流",
-                            requester_name,
-                            item.id,
-                        )
-                else:
-                    result = await self.service.comment_post(
-                        post, once=True, umo=stream
-                    )
-                    if result:
-                        commented += 1
-                        await self._notify(
-                            f"已自动评论 {label} 的说说：{result[0].content}"
-                        )
+                elif status == "error" and detail:
+                    failures.append(detail)
+            return commented, failures
+
+        # 回退路径：若协议端未实现好友/群成员列表接口，则回退好友动态流并仍遵守周冷却与已评防重。
+        posts = await self.service.query_feeds(
+            target_id=None,
+            num=max(5, max_per_run),
+            no_self=True,
+            no_commented=True,
+            lookahead=4,
+        )
+        cooldown_days = int(self.config.comment.user_cooldown_days or 7)
+        commented = 0
+        failures = []
+        seen_users: set[str] = set()
+        for post in posts:
+            if commented >= max_per_run and source == "schedule":
+                break
+            uid = str(post.uin)
+            label = post.name or uid
+            if (
+                uid in self.config.comment.ignore_users
+                or uid in seen_users
+                or (
+                    self.state
+                    and self.state.is_user_in_cooldown(uid, cooldown_days=cooldown_days)
+                )
+            ):
+                continue
+            seen_users.add(uid)
+            try:
+                acted = await self._submit_auto_comment_post(
+                    post, stream=stream, source=source
+                )
             except Exception as exc:  # noqa: BLE001 - plugin boundary
                 reason = safe_error_text(exc)
                 failures.append(f"{label}：{reason}")
                 self.ctx.logger.warning("自动评论 %s 失败：%s", label, reason)
                 continue
+            if self.state:
+                await self.state.mark_visited(uid)
+            if acted:
+                commented += 1
         return commented, failures
 
     async def _scheduled_comment(self):
@@ -1088,6 +1671,117 @@ class QzonePlugin(MaiBotPlugin):
                 f"定时评论完成：成功 {commented} 条，失败 {len(failures)} 条\n{detail}"
             )
 
+    @staticmethod
+    def _has_self_reply(post: Post, target: Comment, self_uin: int) -> bool:
+        root_tid = target.parent_tid if target.parent_tid is not None else target.tid
+        for item in post.comments:
+            if item.uin != self_uin or item.parent_tid is None:
+                continue
+            if str(item.parent_tid) != str(root_tid):
+                continue
+            if target.parent_tid is None:
+                return True
+            if str(target.uin) in item.content or (
+                target.nickname and target.nickname in item.content
+            ):
+                return True
+        return False
+
+    async def _scheduled_auto_reply(self):
+        """定期检查自己近期说说下的新评论，自动回复或推送审核。"""
+        if not self.service or not self.config.reply.auto_reply_enabled:
+            return
+        try:
+            async with self._auto_reply_lock:
+                self_uin = await self.service.get_uin()
+                post_count = max(1, min(10, int(self.config.reply.check_post_count or 3)))
+                ignore_users = {
+                    str(u).strip()
+                    for u in self.config.reply.ignore_users
+                    if str(u).strip()
+                }
+                posts = await self.service.query_feeds(
+                    target_id=str(self_uin),
+                    pos=0,
+                    num=post_count,
+                    with_detail=True,
+                    lookahead=0,
+                )
+                require_review = bool(self.config.reply.auto_reply_require_review)
+                notify_stream = self._review_notify_target()
+
+                for post in posts:
+                    if not post.reference:
+                        continue
+                    for comment in post.comments:
+                        if (
+                            comment.uin == self_uin
+                            or comment.tid is None
+                            or str(comment.uin) in ignore_users
+                        ):
+                            continue
+                        if self.state and self.state.is_comment_replied(
+                            post.reference, comment.tid
+                        ):
+                            continue
+                        if self._has_self_reply(post, comment, self_uin):
+                            if self.state:
+                                await self.state.mark_comment_replied(
+                                    post.reference, comment.tid
+                                )
+                            continue
+                        if self.reviews.find_pending_target(
+                            kind="reply",
+                            post_reference=post.reference,
+                            comment_tid=comment.tid,
+                        ):
+                            continue
+
+                        try:
+                            content = await self.service.llm.generate_reply(
+                                post, comment
+                            )
+                            if require_review:
+                                async with self._review_lock:
+                                    if self.reviews.find_pending_target(
+                                        kind="reply",
+                                        post_reference=post.reference,
+                                        comment_tid=comment.tid,
+                                    ):
+                                        continue
+                                    item = await self.reviews.add(
+                                        kind="reply",
+                                        requester_id="auto_reply",
+                                        requester_name="自动回评",
+                                        stream_id=notify_stream,
+                                        content=content,
+                                        post=post.model_dump(mode="json"),
+                                        target_comment=comment.model_dump(mode="json"),
+                                    )
+                                if notify_stream:
+                                    await self._send_review_preview(
+                                        item, notify_stream, "自动回评待审核"
+                                    )
+                            else:
+                                reply = await self.service.reply_to_comment(
+                                    post, comment, content=content
+                                )
+                                if self.state:
+                                    await self.state.mark_comment_replied(
+                                        post.reference, comment.tid
+                                    )
+                                await self._notify(
+                                    f"已自动回复 {comment.nickname} 的评论：{reply.content}"
+                                )
+                        except Exception as exc:  # noqa: BLE001 - isolate per comment
+                            self.ctx.logger.warning(
+                                "自动回评 %s 失败：%s",
+                                comment.nickname or comment.uin,
+                                safe_error_text(exc),
+                            )
+        except Exception as exc:  # noqa: BLE001 - task boundary
+            self.ctx.logger.warning("空间自动回评检查失败：%s", safe_error_text(exc))
+
     @HookHandler(
         "chat.receive.after_process",
         name="qzone_message",
@@ -1103,7 +1797,7 @@ class QzonePlugin(MaiBotPlugin):
         account = str(msg.get("account_id") or "")
         cfg = self.config.comment
         probability = max(0, min(1000, int(cfg.read_prob_permille or 0)))
-        now_mono = monotonic()
+        cooldown_days = int(cfg.user_cooldown_days or 7)
         if (
             not self.service
             or msg.get("platform") != "qq"
@@ -1112,7 +1806,10 @@ class QzonePlugin(MaiBotPlugin):
             or user == account
             or not QQ.fullmatch(user)
             or user in cfg.ignore_users
-            or self._no_perm_users.get(user, 0.0) > now_mono
+            or (
+                self.state
+                and self.state.is_user_in_cooldown(user, cooldown_days=cooldown_days)
+            )
             or COMMAND_RE.match(str(msg.get("processed_plain_text") or "").strip())
             or probability <= 0
             or random.randrange(1000) >= probability
@@ -1126,14 +1823,9 @@ class QzonePlugin(MaiBotPlugin):
                     await self._assert_account(account)
                     await self._auto_comment(user, stream, source="auto")
                 except Exception as exc:  # noqa: BLE001 - plugin boundary
-                    reason = safe_error_text(exc)
-                    if "无权限" in reason:
-                        self._no_perm_users[user] = (
-                            monotonic() + _NO_PERM_COOLDOWN_SECONDS
-                        )
-                        if len(self._no_perm_users) > 512:
-                            self._no_perm_users.clear()
-                    self.ctx.logger.warning("空间自动评论失败：%s", reason)
+                    self.ctx.logger.warning(
+                        "空间自动评论失败：%s", safe_error_text(exc)
+                    )
 
         self.auto_task = asyncio.create_task(run())
 
@@ -1187,12 +1879,30 @@ class QzonePlugin(MaiBotPlugin):
         )
         pending_count = len(self.reviews.list_pending()) if self.reviews else 0
         schedule_summary = self.jobs.get_summary() if self.jobs else "未启用定时任务"
+
+        if not self.config.schedule.publish_enabled:
+            prob_status = "未启用定时发帖"
+        else:
+            base_prob = int(self.config.schedule.publish_base_prob or 100)
+            step_prob = int(self.config.schedule.publish_prob_step or 0)
+            misses = self.state.publish_miss_count if self.state else 0
+            eff = (
+                self.state.effective_publish_prob(base_prob, step_prob)
+                if self.state
+                else base_prob
+            )
+            if step_prob > 0:
+                prob_status = f"当前 {eff}%（基础 {base_prob}%，+{step_prob}%/次，已累计跳过 {misses} 次）"
+            else:
+                prob_status = f"{eff}%"
+
         return {
             "account": account,
             "backend": backend_label,
             "adapter": adapter_label,
             "pending_reviews": f"{pending_count} 条待审" if pending_count else "0 条",
             "schedule_status": schedule_summary,
+            "publish_prob_status": prob_status,
         }
 
 

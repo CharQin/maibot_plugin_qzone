@@ -55,6 +55,9 @@ class Host:
             ]
         }
         self.streams = [{"account_id": "10000", "stream_id": "group"}]
+        self.friends = None
+        self.groups = None
+        self.group_members = {}
         self.cookie = "uin=o10000; skey=dummy; p_skey=test"
         self.manifest = json.loads(
             (Path(__file__).resolve().parents[1] / "_manifest.json").read_text(
@@ -84,6 +87,20 @@ class Host:
             assert api_name.endswith("adapter.napcat.action.call")
             a, params = args["args"]["action_name"], args["args"]["params"]
             self.actions.append((a, params))
+            if a == "get_friend_list":
+                if self.friends is None:
+                    return {"success": True, "result": {"status": "failed", "retcode": 1404}}
+                return {"success": True, "result": {"status": "ok", "retcode": 0, "data": self.friends}}
+            if a == "get_group_list":
+                if self.groups is None:
+                    return {"success": True, "result": {"status": "failed", "retcode": 1404}}
+                return {"success": True, "result": {"status": "ok", "retcode": 0, "data": self.groups}}
+            if a == "get_group_member_list":
+                gid = str(params.get("group_id") or "")
+                return {
+                    "success": True,
+                    "result": {"status": "ok", "retcode": 0, "data": self.group_members.get(gid, [])},
+                }
             data = {
                 "get_login_info": {"user_id": 10000, "nickname": "麦麦"},
                 "get_cookies": {"cookies": self.cookie},
@@ -798,7 +815,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(settings.plugin.config_version, "1.0.8")
+        self.assertEqual(settings.plugin.config_version, "1.0.9")
         self.assertEqual(settings.comment.read_prob_permille, 350)
         self.assertTrue(settings.schedule.publish_enabled)
         self.assertEqual(settings.schedule.publish_repeat, "weekdays")
@@ -818,13 +835,29 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         v106 = Settings.model_validate(
             {"plugin": {"config_version": "1.0.6"}}
         )
-        self.assertEqual(v106.plugin.config_version, "1.0.8")
+        self.assertEqual(v106.plugin.config_version, "1.0.9")
 
         v107 = Settings.model_validate(
             {"plugin": {"config_version": "1.0.7"}}
         )
-        self.assertEqual(v107.plugin.config_version, "1.0.8")
+        self.assertEqual(v107.plugin.config_version, "1.0.9")
         self.assertTrue(v107.schedule.publish_require_review)
+
+        v108 = Settings.model_validate(
+            {
+                "plugin": {"config_version": "1.0.8"},
+                "ai": {"reply_prompt": "自定义回评提示词"},
+                "schedule": {
+                    "publish_offset_before": 1800,
+                    "publish_offset_after": 3600,
+                },
+            }
+        )
+        self.assertEqual(v108.plugin.config_version, "1.0.9")
+        self.assertEqual(v108.schedule.publish_jitter_minutes, 60)
+        self.assertEqual(v108.schedule.publish_offset_before, 0)
+        self.assertEqual(v108.schedule.publish_offset_after, 0)
+        self.assertEqual(v108.reply.reply_prompt, "自定义回评提示词")
 
         v103 = Settings.model_validate(
             {
@@ -837,7 +870,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v103.plugin.config_version, "1.0.8")
+        self.assertEqual(v103.plugin.config_version, "1.0.9")
         self.assertEqual(v103.schedule.publish_repeat, "daily")
         self.assertEqual(v103.schedule.comment_repeat, "tuesday")
 
@@ -851,10 +884,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v104.plugin.config_version, "1.0.8")
+        self.assertEqual(v104.plugin.config_version, "1.0.9")
         self.assertEqual(v104.schedule.publish_repeat, "friday")
-        self.assertEqual(v104.schedule.publish_offset_before, 0)
-        self.assertEqual(v104.schedule.publish_offset_after, 0)
+        self.assertEqual(v104.schedule.publish_jitter_minutes, 0)
 
     def test_publish_schedule_offset(self):
         due = datetime(2026, 12, 2, 20, 0, tzinfo=UTC)
@@ -885,6 +917,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sections["display"]["title"], "显示设置")
         self.assertEqual(sections["ai"]["title"], "AI 设置")
         self.assertEqual(sections["comment"]["title"], "自动评论")
+        self.assertEqual(sections["reply"]["title"], "回评设置")
         self.assertEqual(sections["schedule"]["title"], "定时任务")
 
         plugin_fields = sections["plugin"]["fields"]
@@ -901,6 +934,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             "随机评论概率（‰）",
         )
         self.assertEqual(
+            sections["comment"]["fields"]["target_scope"]["label"],
+            "自动评论目标范围",
+        )
+        self.assertEqual(
+            sections["reply"]["fields"]["reply_prompt"]["label"],
+            "回评提示词",
+        )
+        self.assertEqual(
+            sections["reply"]["fields"]["auto_reply_enabled"]["label"],
+            "启用自动回评",
+        )
+        self.assertEqual(
             sections["schedule"]["fields"]["publish_enabled"]["label"],
             "启用定时发帖",
         )
@@ -913,13 +958,28 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             "每天",
         )
         self.assertEqual(
-            sections["schedule"]["fields"]["publish_offset_before"]["label"],
-            "最多提前（秒）",
+            sections["schedule"]["fields"]["publish_jitter_minutes"]["label"],
+            "发帖时间漂移（±分钟）",
         )
         self.assertEqual(
-            sections["schedule"]["fields"]["publish_offset_after"]["label"],
-            "最多延后（秒）",
+            sections["schedule"]["fields"]["comment_jitter_minutes"]["label"],
+            "评论时间漂移（±分钟）",
         )
+        defaults = Settings()
+        self.assertIn("找出一个你感兴趣的主题", defaults.ai.post_prompt)
+        self.assertIn("犀利的评论", defaults.ai.comment_prompt)
+        self.assertIn("请回复此条评论", defaults.reply.reply_prompt)
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_base_prob"]["label"],
+            "定时发帖基础概率（%）",
+        )
+        self.assertEqual(
+            sections["schedule"]["fields"]["publish_prob_step"]["label"],
+            "未触发时递增概率（%）",
+        )
+        self.assertTrue(sections["schedule"]["fields"]["publish_offset_before"]["hidden"])
+        self.assertTrue(sections["schedule"]["fields"]["publish_offset_after"]["hidden"])
+        self.assertTrue(sections["ai"]["fields"]["reply_prompt"]["hidden"])
         self.assertTrue(sections["schedule"]["fields"]["publish_frequency"]["hidden"])
         self.assertTrue(sections["schedule"]["fields"]["publish_weekday"]["hidden"])
         self.assertTrue(sections["schedule"]["fields"]["publish_cron"]["hidden"])
@@ -1143,6 +1203,277 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         status = await self.plugin.webui_status()
         self.assertIn("pending_reviews", status)
         self.assertIn("schedule_status", status)
+        self.assertIn("publish_prob_status", status)
+
+    async def test_auto_comment_friends_and_groups_skips_no_perm_and_enforces_weekly_cooldown(self):
+        self.host.friends = [{"user_id": 22222}, {"user_id": 10000}]
+        self.host.groups = [{"group_id": 9001}, {"group_id": 9002}]
+        self.host.group_members = {
+            "9001": [{"user_id": 55555}],  # 陌生人无权限
+            "9002": [{"user_id": 66666}],  # 被忽略的群
+        }
+        self.cfg["comment"].update(
+            target_scope="friends_and_groups",
+            user_cooldown_days=7,
+            post_pos_min=2,
+            post_pos_max=3,
+            max_per_run=1,
+            ignore_groups=["9002"],
+        )
+        self.cfg["schedule"]["comment_require_review"] = False
+        await self.reload()
+
+        async def fake_list_posts(target_id, pos, num):
+            if str(target_id) == "55555":
+                raise RuntimeError("无权限查看 QQ 55555 的说说")
+            if str(target_id) == "22222":
+                return [
+                    Post(uin=22222, tid="p1", name="甲", text="第1条"),
+                    Post(uin=22222, tid="p2", name="甲", text="第2条"),
+                    Post(uin=22222, tid="p3", name="甲", text="第3条"),
+                ]
+            return []
+
+        detail_calls = []
+
+        async def fake_detail(post):
+            detail_calls.append(post.tid)
+            return post
+
+        with (
+            patch.object(self.plugin.service.backend, "list_posts", side_effect=fake_list_posts),
+            patch.object(self.plugin.service, "get_post_detail", side_effect=fake_detail),
+            patch("maibot_qzone.plugin.random.shuffle", lambda xs: xs.sort(reverse=True)),
+        ):
+            # 降序后先抽 55555（无权限静默跳过），再抽 22222（从第 2~3 条里随机挑 1 条评论）
+            commented, failures = await self.plugin._auto_comment(source="schedule")
+        self.assertEqual(commented, 1)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(detail_calls), 1)
+        self.assertIn(detail_calls[0], ("p2", "p3"))
+        self.assertTrue(self.plugin.state.is_user_in_cooldown("55555", cooldown_days=7))
+        self.assertTrue(self.plugin.state.is_user_in_cooldown("22222", cooldown_days=7))
+        self.assertTrue(self.plugin.state.is_post_commented(f"22222:{detail_calls[0]}"))
+
+        # 重载后，一周冷却与已评论防重仍生效：再次自动评论不会再查 55555 或 22222
+        await self.reload()
+        self.assertTrue(self.plugin.state.is_user_in_cooldown("22222", cooldown_days=7))
+        with patch.object(
+            self.plugin.service.backend, "list_posts", new=AsyncMock()
+        ) as mocked_list:
+            c2, f2 = await self.plugin._auto_comment(source="schedule")
+        self.assertEqual((c2, f2), (0, []))
+        mocked_list.assert_not_awaited()
+
+        # 但手动指令不受一周冷却限制，仍可指定具体第 1 条说说提交评论审核
+        with (
+            patch.object(self.plugin.service.backend, "list_posts", side_effect=fake_list_posts),
+            patch.object(self.plugin.service, "get_post_detail", side_effect=fake_detail),
+        ):
+            await self.cmd("评说说 @22222 1", user="12345")
+        self.assertTrue(any("已提交管理员审核" in s for s in self.host.sent))
+
+    async def test_scheduled_publish_progressive_probability_increments_and_resets(self):
+        self.cfg["plugin"]["review_notify_stream"] = "group"
+        self.cfg["schedule"].update(
+            publish_enabled=True,
+            publish_require_review=True,
+            publish_base_prob=30,
+            publish_prob_step=25,
+        )
+        await self.reload()
+
+        # 第 1 次未命中（50 > 30）-> 跳过，概率升至 55%
+        with patch("maibot_qzone.plugin.random.randint", return_value=50):
+            await self.plugin._scheduled_publish()
+        self.assertEqual(len(self.plugin.reviews.list_pending()), 0)
+        self.assertEqual(self.plugin.state.publish_miss_count, 1)
+        self.assertEqual(self.plugin.state.effective_publish_prob(30, 25), 55)
+
+        # 重载后递增状态持久保留；第 2 次未命中（70 > 55）-> 跳过，概率升至 80%
+        await self.reload()
+        self.assertEqual(self.plugin.state.publish_miss_count, 1)
+        with patch("maibot_qzone.plugin.random.randint", return_value=70):
+            await self.plugin._scheduled_publish()
+        self.assertEqual(self.plugin.state.publish_miss_count, 2)
+        self.assertEqual(self.plugin.state.effective_publish_prob(30, 25), 80)
+
+        # 第 3 次命中（75 <= 80）-> 提交审核并重置概率恢复为基础 30%
+        with patch("maibot_qzone.plugin.random.randint", return_value=75):
+            await self.plugin._scheduled_publish()
+        self.assertEqual(len(self.plugin.reviews.list_pending()), 1)
+        self.assertEqual(self.plugin.state.publish_miss_count, 0)
+        self.assertEqual(self.plugin.state.effective_publish_prob(30, 25), 30)
+
+    async def test_auto_reply_queues_new_comments_and_respects_ignore_list(self):
+        self.cfg["plugin"]["review_notify_stream"] = "group"
+        self.cfg["reply"].update(
+            auto_reply_enabled=True,
+            auto_reply_require_review=True,
+            check_post_count=2,
+            ignore_users=["99999"],
+            reply_prompt="温柔回复",
+        )
+        await self.reload()
+        own_post = Post(
+            uin=10000,
+            tid="self1",
+            name="麦麦",
+            text="下雪啦",
+            comments=[
+                Comment(uin=10000, nickname="麦麦", content="自己", create_time=1, tid="c0"),
+                Comment(uin=99999, nickname="忽略者", content="忽略", create_time=2, tid="c1"),
+                Comment(uin=33333, nickname="好友", content="好美呀", create_time=3, tid="c2"),
+            ],
+        )
+        with patch.object(
+            self.plugin.service, "query_feeds", new=AsyncMock(return_value=[own_post])
+        ):
+            await self.plugin._scheduled_auto_reply()
+            # 重复运行不应重复入队同一评论
+            await self.plugin._scheduled_auto_reply()
+
+        pending = self.plugin.reviews.list_pending()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].kind, "reply")
+        self.assertEqual(pending[0].target_comment["tid"], "c2")
+        self.assertIn("温柔回复", self.host.llm_prompts[-1][0]["content"])
+
+    async def test_vision_comment_sends_data_url_and_falls_back_to_text(self):
+        from PIL import Image
+
+        img_path = Path(self.temp.name) / "sample.png"
+        Image.new("RGB", (32, 32), color=(120, 180, 220)).save(img_path, format="PNG")
+
+        llm_calls = []
+
+        async def fake_generate(prompt, model="", **kwargs):
+            llm_calls.append((model, prompt))
+            return {"success": True, "response": "蓝色的天空真好看"}
+
+        post = Post(
+            uin=22222,
+            tid="img1",
+            name="甲",
+            text="",
+            images=["https://photogz.photo.store.qq.com/sample.png"],
+        )
+        self.plugin.service.llm.available_models = ["planner", "vlm"]
+        with (
+            patch.object(
+                self.plugin.fetcher,
+                "fetch_url_to_cache",
+                new=AsyncMock(return_value=img_path),
+            ),
+            patch.object(self.plugin.ctx.llm, "generate", side_effect=fake_generate),
+        ):
+            text = await self.plugin.service.llm.generate_comment(post)
+
+        self.assertEqual(text, "蓝色的天空真好看")
+        self.assertEqual(len(llm_calls), 1)
+        self.assertEqual(llm_calls[0][0], "vlm")
+        user_parts = llm_calls[0][1][-1]["content"]
+        self.assertIsInstance(user_parts, list)
+        self.assertEqual(user_parts[1]["type"], "image_url")
+        self.assertTrue(
+            user_parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        )
+
+        # 视觉模型失败时自动无缝降级为纯文本评论
+        fallback_calls = []
+
+        async def fail_vision_then_text(prompt, model="", **kwargs):
+            fallback_calls.append((model, prompt))
+            if isinstance(prompt[-1]["content"], list):
+                return {"success": False, "error": "model does not support image"}
+            return {"success": True, "response": "纯文本降级评论"}
+
+        with (
+            patch.object(
+                self.plugin.fetcher,
+                "fetch_url_to_cache",
+                new=AsyncMock(return_value=img_path),
+            ),
+            patch.object(
+                self.plugin.ctx.llm, "generate", side_effect=fail_vision_then_text
+            ),
+        ):
+            fallback_text = await self.plugin.service.llm.generate_comment(post)
+
+        self.assertEqual(fallback_text, "纯文本降级评论")
+        self.assertEqual(len(fallback_calls), 2)
+        self.assertIsInstance(fallback_calls[1][1][-1]["content"], str)
+
+    async def test_llm_action_tools_view_like_comment_publish_delete_and_review(self):
+        self.cfg["ai"].update(
+            allow_view_tool=True,
+            allow_action_tools=False,
+            tool_require_review=True,
+        )
+        await self.reload()
+
+        # 未开启主动操作时，点赞/评论/发帖/删帖均拒绝
+        r_like = await self.plugin.view_tool(
+            qq="22222", like=True, platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("未启用空间主动操作工具", r_like["content"])
+        r_pub = await self.plugin.publish_tool(
+            text="测试", platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("未启用空间主动操作工具", r_pub["content"])
+
+        # 开启主动操作 + 审核模式
+        self.cfg["ai"].update(allow_action_tools=True, tool_require_review=True)
+        await self.reload()
+
+        schema = self.plugin.get_webui_config_schema()
+        vision_field = schema["sections"]["ai"]["fields"]["vision_model"]
+        self.assertEqual(vision_field["ui_type"], "select")
+
+        # 查看并点赞（同时记住短编号 1）
+        v = await self.plugin.view_tool(
+            qq="22222", count=1, like=True, platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("【短编号 1】（已点赞）", v["content"])
+        self.assertIn("like_qzone", dict(self.host.actions))
+
+        # 审核模式下，评论与发帖均进入审核队列而不直接调用写接口
+        c = await self.plugin.comment_tool(
+            selection=1, comment_text="真不错", platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("已提交管理员审核", c["content"])
+        self.assertNotIn("comment_qzone", dict(self.host.actions))
+
+        p = await self.plugin.publish_tool(
+            text="AI 想发一条说说", platform="qq", stream_id="group", user_id="33333"
+        )
+        self.assertIn("已提交管理员审核", p["content"])
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+
+        # 关闭审核模式后：非管理员不能直发/删帖；管理员可直发并按短编号删除
+        self.cfg["ai"].update(tool_require_review=False)
+        await self.reload()
+        denied_pub = await self.plugin.publish_tool(
+            text="非管理员直发", platform="qq", stream_id="group", user_id="33333"
+        )
+        self.assertIn("仅限空间管理员", denied_pub["content"])
+
+        ok_pub = await self.plugin.publish_tool(
+            text="管理员直发说说", platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("已发布说说（短编号 1）", ok_pub["content"])
+        self.assertEqual(dict(self.host.actions)["send_qzone_msg"]["content"], "管理员直发说说")
+
+        denied_del = await self.plugin.delete_tool(
+            selection=1, platform="qq", stream_id="group", user_id="33333"
+        )
+        self.assertIn("仅限空间管理员", denied_del["content"])
+
+        ok_del = await self.plugin.delete_tool(
+            selection=1, platform="qq", stream_id="group", user_id="12345"
+        )
+        self.assertIn("已删除短编号 1", ok_del["content"])
+        self.assertIn("delete_qzone_msg", dict(self.host.actions))
 
 
 if __name__ == "__main__":
