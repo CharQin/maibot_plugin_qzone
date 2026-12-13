@@ -46,7 +46,7 @@ class QzoneHttpClient:
         transport_retry: int = 0,
     ) -> dict[str, Any]:
         ctx = await self.session.get_ctx()
-        request_headers = headers or ctx.headers()
+        request_headers = {**ctx.headers(), **(headers or {})}
         request_timeout = aiohttp.ClientTimeout(
             total=timeout or self.cfg.connection.timeout
         )

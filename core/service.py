@@ -85,8 +85,9 @@ class QzoneService:
                 posts = await self.backend.list_recent_posts(offset, count)
                 if not posts and not lookahead:
                     raise RuntimeError("动态流暂无可见说说")
+            raw_count = len(posts)
             if not posts:
-                continue
+                break
             if lookahead:
                 posts = [post for post in posts if post.reference]
             if no_self:
@@ -102,7 +103,7 @@ class QzoneService:
                 return posts
             for post in posts:
                 matched.setdefault(post.reference, post)
-            if len(matched) >= num:
+            if len(matched) >= num or raw_count < count:
                 break
         return list(matched.values())[:num]
 

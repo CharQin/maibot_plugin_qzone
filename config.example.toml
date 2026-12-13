@@ -1,11 +1,11 @@
-# 麦麦 QQ 空间插件默认配置
+# 麦麦QQ空间插件默认配置
 # 管理员示例：admins = ["12345678"]
 
 [plugin]                         # 基础设置
 enabled = true                   # 是否启用插件
-config_version = "1.0.7"         # 配置结构版本，请勿手动修改
+config_version = "1.0.8"         # 配置结构版本，请勿手动修改
 admins = []                      # 管理员 QQ 号，允许直接发帖、删帖、查看访客和审核稿件
-review_notify_stream = ""        # 新稿件额外通知到的聊天流；留空只在提交会话提示
+review_notify_stream = ""        # 新稿件额外通知到的聊天流；定时发帖/评论需审核时也会推送至此
 
 [connection]                     # 连接设置
 adapter = "snowluma"             # QQ 适配器：snowluma 或 napcat
@@ -19,11 +19,13 @@ cards = false                    # 是否发送图文卡片
 
 [ai]                             # AI 设置
 model = ""                       # AI 模型任务；留空使用宿主默认
-post_prompt = "写一条自然、简短的 QQ 空间说说。"          # 自动写帖提示词
+post_prompt = "写一条自然、简短的 QQ 空间说说。"          # 自动写帖提示词（支持 {current_time} / {scene}）
 comment_prompt = "给这条说说写一句自然、贴合内容的评论。"  # 评论提示词
 reply_prompt = "结合说说正文，简短回复指定评论。"          # 回评提示词
-history_stream = ""              # 定时写帖参考的单个聊天流
-history_all_streams = false      # 是否改为参考全部活跃聊天流
+history_stream = ""              # 写说说参考的单个聊天流
+history_all_streams = false      # 是否改为参考全部活跃聊天流（手动和定时均生效）
+history_ignore_streams = []      # 写说说时忽略的聊天流（如审核通知群、测试群）
+history_days = 2                 # 聊天记录回溯天数（1～7 天）
 history_count = 0                # 参考消息总条数（0～1000）
 allow_view_tool = false          # 是否允许 AI 主动读取空间说说
 
@@ -37,12 +39,14 @@ ignore_users = []                # 自动评论忽略名单（QQ 号）
 [schedule]                       # 定时任务
 timezone = "Asia/Shanghai"       # 任务时区
 publish_enabled = false          # 启用定时发帖
+publish_require_review = true    # 定时发帖是否先推送管理员审核再发布
 publish_repeat = "daily"         # daily / weekdays / monday ... sunday
 publish_hour = 20                # 发帖小时（0～23）
 publish_minute = 0               # 发帖分钟（0～59）
 publish_offset_before = 0        # 最多提前秒数（0～3600）
 publish_offset_after = 0         # 最多延后秒数（0～3600）
 comment_enabled = false          # 启用定时评论
+comment_require_review = false   # 定时/自动评论是否先推送管理员审核再发送
 comment_repeat = "daily"         # daily / weekdays / monday ... sunday
 comment_hour = 12                # 评论小时（0～23）
 comment_minute = 0               # 评论分钟（0～59）

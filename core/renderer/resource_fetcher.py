@@ -6,7 +6,7 @@ import logging
 import socket
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiofiles
 import aiohttp
@@ -108,14 +108,18 @@ class ResourceFetcher:
         digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).hexdigest()
         return self.resource_dir / f"{prefix}_{digest}{suffix}"
 
-    async def _download_bytes(self, url: str) -> bytes | None:
-        """Only render network resources from QQ's media domains."""
+    @staticmethod
+    def _is_allowed_media_url(url: str) -> bool:
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme not in ("http", "https") or not any(
+        return parsed.scheme in ("http", "https") and any(
             host == domain or host.endswith("." + domain)
             for domain in ("qq.com", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com")
-        ):
+        )
+
+    async def _download_bytes(self, url: str) -> bytes | None:
+        """Only render network resources from QQ's media domains."""
+        if not self._is_allowed_media_url(url):
             return None
 
         errors: list[str] = []
@@ -141,21 +145,31 @@ class ResourceFetcher:
             sock_read=max(request_timeout, 20),
         )
         connector = aiohttp.TCPConnector(family=socket.AF_INET, ttl_dns_cache=300)
-        async with (
-            aiohttp.ClientSession(
-                timeout=timeout,
-                connector=connector,
-                headers=self._headers,
-                trust_env=True,
-            ) as session,
-            session.get(url, allow_redirects=False) as response,
-        ):
-            response.raise_for_status()
-            if response.status != 200:
-                raise ValueError("unexpected media status")
-            buf = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                buf.extend(chunk)
-                if len(buf) > 12 * 1024 * 1024:
-                    raise ValueError("image too large")
-            return bytes(buf)
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            headers=self._headers,
+            trust_env=True,
+        ) as session:
+            current_url = url
+            for _ in range(4):
+                async with session.get(current_url, allow_redirects=False) as response:
+                    if response.status in (301, 302, 303, 307, 308):
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise ValueError("redirect missing location")
+                        next_url = urljoin(current_url, location)
+                        if not self._is_allowed_media_url(next_url):
+                            raise ValueError("redirect host not allowed")
+                        current_url = next_url
+                        continue
+                    response.raise_for_status()
+                    if response.status != 200:
+                        raise ValueError("unexpected media status")
+                    buf = bytearray()
+                    async for chunk in response.content.iter_chunked(65536):
+                        buf.extend(chunk)
+                        if len(buf) > 12 * 1024 * 1024:
+                            raise ValueError("image too large")
+                    return bytes(buf)
+            raise ValueError("too many media redirects")

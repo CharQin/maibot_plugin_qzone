@@ -147,7 +147,11 @@ class Post(pydantic.BaseModel):
 
     def to_str(self) -> str:
         """Format post content for the plain-text preview."""
-        created_at = datetime.fromtimestamp(self.create_time).strftime("%Y-%m-%d %H:%M")
+        created_at = (
+            datetime.fromtimestamp(self.create_time).strftime("%Y-%m-%d %H:%M")
+            if self.create_time > 0
+            else "未知时间"
+        )
         lines = [f"### {self.name or '说说'} · {created_at}"]
         if self.text:
             lines.append(f"\n\n{remove_em_tags(self.text)}\n\n")

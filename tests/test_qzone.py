@@ -1,12 +1,28 @@
 """Offline tests: real MaiBot SDK, fake Host RPC and no QQ requests."""
 
 import base64
+import importlib.util
 import json
+import sys
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
+
+_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+_VENDOR_DIR = _PLUGIN_ROOT / "_vendor"
+if str(_VENDOR_DIR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR_DIR))
+if "maibot_qzone" not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        "maibot_qzone",
+        _PLUGIN_ROOT / "__init__.py",
+        submodule_search_locations=[str(_PLUGIN_ROOT)],
+    )
+    _pkg = importlib.util.module_from_spec(_spec)
+    sys.modules["maibot_qzone"] = _pkg
+    _spec.loader.exec_module(_pkg)
 
 from aiohttp import web
 from maibot_qzone.core.api.response import ApiResponse
@@ -118,7 +134,7 @@ class Host:
             return {"success": True, "response": "阳光很好。"}
         if cap == "message.get_by_id":
             return {"success": True, "message": self.history}
-        if cap == "message.get_recent":
+        if cap in ("message.get_recent", "message.get_by_time_in_chat"):
             return {
                 "success": True,
                 "messages": self.recent_messages.get(args.get("chat_id"), []),
@@ -298,10 +314,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(commented, 1)
         self.assertEqual(failures, ["甲：生成评论失败"])
         self.assertEqual(query.await_args.kwargs["lookahead"], 4)
-        self.assertIn("已自动评论 乙 的说说", self.host.sent)
+        self.assertIn("已自动评论 乙 的说说：阳光很好。", self.host.sent)
 
     async def test_scheduled_publish_failure_is_reported(self):
         self.cfg["schedule"]["notify_stream"] = "group"
+        self.cfg["schedule"]["publish_require_review"] = False
         await self.reload()
         failure = RuntimeError("模型暂时不可用")
         with patch.object(
@@ -781,7 +798,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(settings.plugin.config_version, "1.0.7")
+        self.assertEqual(settings.plugin.config_version, "1.0.8")
         self.assertEqual(settings.comment.read_prob_permille, 350)
         self.assertTrue(settings.schedule.publish_enabled)
         self.assertEqual(settings.schedule.publish_repeat, "weekdays")
@@ -801,7 +818,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         v106 = Settings.model_validate(
             {"plugin": {"config_version": "1.0.6"}}
         )
-        self.assertEqual(v106.plugin.config_version, "1.0.7")
+        self.assertEqual(v106.plugin.config_version, "1.0.8")
+
+        v107 = Settings.model_validate(
+            {"plugin": {"config_version": "1.0.7"}}
+        )
+        self.assertEqual(v107.plugin.config_version, "1.0.8")
+        self.assertTrue(v107.schedule.publish_require_review)
 
         v103 = Settings.model_validate(
             {
@@ -814,7 +837,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v103.plugin.config_version, "1.0.7")
+        self.assertEqual(v103.plugin.config_version, "1.0.8")
         self.assertEqual(v103.schedule.publish_repeat, "daily")
         self.assertEqual(v103.schedule.comment_repeat, "tuesday")
 
@@ -828,7 +851,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v104.plugin.config_version, "1.0.7")
+        self.assertEqual(v104.plugin.config_version, "1.0.8")
         self.assertEqual(v104.schedule.publish_repeat, "friday")
         self.assertEqual(v104.schedule.publish_offset_before, 0)
         self.assertEqual(v104.schedule.publish_offset_after, 0)
@@ -982,9 +1005,144 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         }
         verb, args = command_parts({"verb": "看说说", "args": "@群友 2~4"}, message)
         self.assertEqual((verb, feed_args(args, 1)), ("看说说", ("22222", 1, 3)))
-        for bad in ("0", "3~1", "1~200", "@某人 1", "-1", "201"):
+        self.assertEqual(feed_args("1-3", 1), (None, 0, 3))
+        for bad in ("0", "3~1", "1~200", "@某人 1", "-1", "201", "@0 1"):
             with self.assertRaises(ValueError):
                 feed_args(bad, 1)
+
+    async def test_manual_write_reads_configured_streams_and_keeps_newest_tail(self):
+        self.host.streams = [
+            {"account_id": "10000", "stream_id": "admin_grp", "group_name": "审核群"},
+            {"account_id": "10000", "stream_id": "active_grp", "group_name": "交流群"},
+        ]
+        long_old = "旧消息" * 3500
+        self.host.recent_messages = {
+            "admin_grp": [
+                {
+                    "message_id": "a1",
+                    "timestamp": 100,
+                    "raw_message": [{"type": "text", "data": "定时说说已发布：干扰"}],
+                }
+            ],
+            "active_grp": [
+                {
+                    "message_id": "m0",
+                    "timestamp": 10,
+                    "message_info": {"user_info": {"user_nickname": "甲"}},
+                    "raw_message": [{"type": "text", "data": long_old}],
+                },
+                {
+                    "message_id": "m1",
+                    "timestamp": 20,
+                    "is_command": True,
+                    "raw_message": [{"type": "text", "data": "/看说说"}],
+                },
+                {
+                    "message_id": "m2",
+                    "timestamp": 30,
+                    "message_info": {
+                        "user_info": {"user_cardname": "小明"},
+                        "group_info": {"group_name": "交流群"},
+                    },
+                    "raw_message": [{"type": "text", "data": "今天下雪了好漂亮"}],
+                },
+            ],
+        }
+        self.cfg["ai"].update(
+            history_all_streams=True,
+            history_ignore_streams=["admin_grp"],
+            history_count=20,
+        )
+        await self.reload()
+        await self.cmd("写说说", user="12345", stream="admin_grp")
+        material = self.host.llm_prompts[-1][-1]["content"]
+        self.assertIn("小明: 今天下雪了好漂亮", material)
+        self.assertNotIn("定时说说已发布", material)
+        self.assertNotIn("/看说说", material)
+
+    async def test_scheduled_publish_and_comment_push_to_review_queue(self):
+        self.cfg["plugin"]["review_notify_stream"] = "admin_grp"
+        self.cfg["schedule"]["publish_require_review"] = True
+        self.cfg["schedule"]["comment_require_review"] = True
+        await self.reload()
+
+        await self.plugin._scheduled_publish()
+        self.assertNotIn("send_qzone_msg", dict(self.host.actions))
+        self.assertTrue(any("定时说说待审核" in s for s in self.host.sent))
+        self.assertEqual(len(self.plugin.reviews.list_pending()), 1)
+
+        # 不加空格的 过稿1、改稿、重写 等命令均可正常识别
+        await self.cmd("改稿1 修改后的说说正文")
+        self.assertEqual(self.plugin.reviews.get_pending(1).content, "修改后的说说正文")
+        await self.cmd("重写#1 更温柔一点")
+        self.assertEqual(self.plugin.reviews.get_pending(1).content, "阳光很好。")
+        await self.cmd("过稿1")
+        self.assertEqual(
+            dict(self.host.actions)["send_qzone_msg"]["content"], "阳光很好。"
+        )
+
+        # 自动评论进入审核队列且不直接发送 comment_qzone
+        posts = [Post(uin=22222, tid="p99", name="乙", text="今天天气真好")]
+        with patch.object(
+            self.plugin.service, "query_feeds", new=AsyncMock(return_value=posts)
+        ):
+            commented, failures = await self.plugin._auto_comment(source="schedule")
+        self.assertEqual((commented, failures), (1, []))
+        self.assertNotIn("comment_qzone", dict(self.host.actions))
+        self.assertTrue(any("定时评论待审核" in s for s in self.host.sent))
+
+    async def test_requester_name_uses_maibot_fields_and_qzone_view_accepts_self(self):
+        self.cfg["ai"]["allow_view_tool"] = True
+        await self.reload()
+        m = {
+            "account_id": "10000",
+            "message_id": "88",
+            "session_id": "group",
+            "platform": "qq",
+            "message_info": {
+                "user_info": {
+                    "user_id": "12345",
+                    "user_nickname": "三尺白绫",
+                    "user_cardname": "白绫名片",
+                }
+            },
+            "raw_message": [{"type": "text", "data": "写说说 测试昵称"}],
+        }
+        group = COMMAND_RE.fullmatch("写说说 测试昵称").groupdict()
+        await self.plugin.command(
+            stream_id="group",
+            user_id="12345",
+            platform="qq",
+            matched_groups=group,
+            message=m,
+        )
+        item = self.plugin.reviews.get_pending(1)
+        self.assertEqual(item.requester_name, "白绫名片")
+
+        result = await self.plugin.view_tool(
+            qq="self", count=2, platform="qq", stream_id="group"
+        )
+        self.assertIn("春天", result["content"])
+
+    async def test_query_feeds_stops_lookahead_when_recent_feed_exhausted(self):
+        self.plugin.service.backend.list_recent_posts = AsyncMock(
+            return_value=[Post(uin=10000, tid="self1", name="麦麦", text="自己")]
+        )
+        posts = await self.plugin.service.query_feeds(
+            num=5, no_self=True, no_commented=False, lookahead=4
+        )
+        self.assertEqual(posts, [])
+        self.assertEqual(self.plugin.service.backend.list_recent_posts.await_count, 1)
+
+    async def test_hidden_legacy_cron_never_runs_when_disabled_and_manifest_name(self):
+        self.cfg["schedule"]["publish_enabled"] = False
+        self.cfg["schedule"]["publish_cron"] = "0 */6 * * *"
+        await self.reload()
+        self.assertEqual(self.plugin.jobs.tasks, [])
+        self.assertEqual(self.host.manifest["name"], "麦麦QQ空间")
+        status = await self.plugin.webui_status()
+        self.assertIn("pending_reviews", status)
+        self.assertIn("schedule_status", status)
 
 
 if __name__ == "__main__":

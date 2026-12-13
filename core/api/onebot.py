@@ -194,11 +194,11 @@ class OneBotQzoneAPI(QzoneBackend):
             ):
                 upload_images.append(source)
                 continue
-            images = await normalize_images([source])
-            if not images:
+            normalized = await normalize_images([source])
+            if not normalized:
                 raise RuntimeError("无法读取要发布的图片")
             upload_images.append(
-                f"base64://{base64.b64encode(images[0]).decode('ascii')}"
+                f"base64://{base64.b64encode(normalized[0]).decode('ascii')}"
             )
         # The action requires a nonempty content field, including for image posts.
         data = await self._call(

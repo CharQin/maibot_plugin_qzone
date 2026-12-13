@@ -135,8 +135,12 @@ class QzoneParser:
 
             # 时间
             ts = v.get("time")
-            ts_int = ts if isinstance(ts, int) else 0
-            dt = datetime.datetime.fromtimestamp(ts_int).strftime("%m-%d %H:%M")
+            ts_int = ts if isinstance(ts, int) and ts > 0 else 0
+            dt = (
+                datetime.datetime.fromtimestamp(ts_int).strftime("%m-%d %H:%M")
+                if ts_int
+                else "-"
+            )
 
             # 访客
             name = v.get("name")
@@ -284,8 +288,18 @@ class QzoneParser:
                     continue
 
                 soup = bs4.BeautifulSoup(html_content, "html.parser")
+                for br in soup.find_all("br"):
+                    br.replace_with("\n")
                 text_div = soup.find("div", class_="f-info")
-                text = text_div.get_text(strip=True) if text_div else ""
+                text = (
+                    "\n".join(
+                        line.strip()
+                        for line in text_div.get_text().splitlines()
+                        if line.strip()
+                    )
+                    if text_div
+                    else ""
+                )
 
                 rt_con = ""
                 txt_box = soup.select_one("div.txt-box")
@@ -320,9 +334,9 @@ class QzoneParser:
                     if content_div:
                         for operation in content_div.select("div.comments-op"):
                             operation.decompose()
-                        content = content_div.get_text(" ", strip=True).split(
-                            ":", 1
-                        )[-1]
+                        raw_comment = content_div.get_text(" ", strip=True)
+                        parts = re.split(r"[:：]", raw_comment, maxsplit=1)
+                        content = parts[-1].strip()
                     else:
                         content = ""
                     time_span = item.select_one("span.state")

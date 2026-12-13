@@ -217,6 +217,8 @@ class ReviewStore:
         )
 
     def _resolve_id(self, value: int | str | None) -> int:
+        if isinstance(value, str):
+            value = value.strip().lstrip("#").strip()
         if value in (None, ""):
             pending = self.list_pending()
             if not pending:
@@ -250,13 +252,15 @@ class ReviewStore:
         self,
         *,
         kind: ReviewKind,
-        requester_id: str,
+        requester_id: str | None = None,
         post_reference: str,
         comment_tid: str | None = None,
     ) -> ReviewItem | None:
-        """查找同一提交者对同一目标的待审稿件，避免重复生成和重复评论。"""
+        """查找针对同一目标的待审稿件，避免重复生成和重复评论。"""
         for item in self.list_pending():
-            if item.kind != kind or item.requester_id != str(requester_id):
+            if item.kind != kind:
+                continue
+            if requester_id is not None and item.requester_id != str(requester_id):
                 continue
             if kind == "reply":
                 target = item.target_comment or {}
@@ -337,7 +341,32 @@ class ReviewStore:
         self._save_sync()
         return current
 
-    def withdraw(self, value: int | str | None, requester_id: str) -> ReviewItem:
+    async def update_content(self, item: ReviewItem, content: str) -> ReviewItem:
+        return await asyncio.to_thread(self._update_content_sync, item, content)
+
+    def _update_content_sync(self, item: ReviewItem, content: str) -> ReviewItem:
+        current = self._items.get(item.id)
+        if current is None:
+            raise ValueError(f"稿件#{item.id}不存在")
+        if current.status != "pending":
+            raise ValueError(f"稿件#{item.id}已处理，无法修改")
+        current.content = str(content)
+        current.last_error = ""
+        self._save_sync()
+        return current
+
+    async def record_error(self, item: ReviewItem, last_error: str) -> ReviewItem:
+        return await asyncio.to_thread(self._record_error_sync, item, last_error)
+
+    def _record_error_sync(self, item: ReviewItem, last_error: str) -> ReviewItem:
+        current = self._items.get(item.id)
+        if current is None:
+            return item
+        current.last_error = str(last_error or "")[:300]
+        self._save_sync()
+        return current
+
+    def _withdraw_sync(self, value: int | str | None, requester_id: str) -> ReviewItem:
         item = self.get_pending(value)
         if item.requester_id != str(requester_id):
             raise ValueError("只能撤回自己提交的稿件")
@@ -347,3 +376,6 @@ class ReviewStore:
         self._cleanup_images_sync(item)
         self._save_sync()
         return item
+
+    async def withdraw(self, value: int | str | None, requester_id: str) -> ReviewItem:
+        return await asyncio.to_thread(self._withdraw_sync, value, requester_id)

@@ -12,7 +12,7 @@ from pydantic import model_validator
 from .adapter import AdapterClient
 
 HOST_DEFAULT_MODEL = "__host_default__"
-LATEST_CONFIG_VERSION = "1.0.7"
+LATEST_CONFIG_VERSION = "1.0.8"
 REPEAT_TYPE = Literal[
     "daily",
     "weekdays",
@@ -224,20 +224,34 @@ class AI(PluginConfigBase):
     )
     history_stream: str = _ui_field(
         "",
-        label="定时写帖参考聊天流",
-        hint="定时 AI 发帖时参考的聊天流；留空则不读取聊天记录。",
+        label="参考聊天流",
+        hint="写说说时参考的单个聊天流；未开启「全选所有聊天流」且留空时，手动写说说默认读取当前会话。",
         widget="chat-stream",
     )
     history_all_streams: bool = _ui_field(
         False,
         label="全选所有聊天流",
-        hint="开启后，定时写帖会从所有活跃聊天流中取样；优先于上方单聊选择。",
+        hint="开启后，手动和定时写说说都会从全部活跃聊天流中均衡取样；优先于上方单个聊天流。",
         widget="switch",
+    )
+    history_ignore_streams: list[str] = _ui_list_field(
+        label="写说说忽略聊天流",
+        hint="抓取聊天记录时跳过这些聊天流（例如审核通知群、测试群）。",
+        widget="chat-stream",
+    )
+    history_days: int = _ui_field(
+        2,
+        label="聊天记录回溯天数",
+        hint="写说说时回溯最近几天的聊天记录，范围 1～7 天。",
+        widget="number",
+        step=1,
+        ge=1,
+        le=7,
     )
     history_count: int = _ui_field(
         0,
         label="参考消息条数",
-        hint="AI 写帖时最多引用的聊天消息总数，范围 0～1000；0 表示不读取聊天记录。",
+        hint="AI 写说说时最多引用的聊天消息总数，范围 0～1000；0 表示不读取聊天记录。",
         widget="number",
         step=1,
         ge=0,
@@ -311,7 +325,14 @@ class Schedule(PluginConfigBase):
     publish_enabled: bool = _ui_field(
         False,
         label="启用定时发帖",
-        hint="开启后按下方频率和时间自动生成并发布一条说说。",
+        hint="开启后按下方频率和时间自动生成说说（默认进入管理员审核，也可关闭审核直发）。",
+        widget="switch",
+        group="定时发帖",
+    )
+    publish_require_review: bool = _ui_field(
+        True,
+        label="定时发帖需管理员审核",
+        hint="开启后，定时生成的说说先进入审核队列并推送审核卡片，管理员过稿后才发布；关闭则直接发布。",
         widget="switch",
         group="定时发帖",
     )
@@ -365,6 +386,13 @@ class Schedule(PluginConfigBase):
         False,
         label="启用定时评论",
         hint="开启后按下方频率和时间自动浏览并评论好友说说。",
+        widget="switch",
+        group="定时评论",
+    )
+    comment_require_review: bool = _ui_field(
+        False,
+        label="自动评论需管理员审核",
+        hint="开启后，定时评论与随机触发评论先进入审核队列，管理员过稿后才发送；关闭则直接评论。",
         widget="switch",
         group="定时评论",
     )
@@ -502,10 +530,7 @@ def _migrate_legacy_config(data: Any) -> Any:
     if not isinstance(plugin, dict):
         return migrated
     version = _version_tuple(plugin.get("config_version"))
-    if version >= (1, 0, 7):
-        return migrated
-    if version >= (1, 0, 6):
-        plugin["config_version"] = LATEST_CONFIG_VERSION
+    if version >= (1, 0, 8):
         return migrated
     if version >= (1, 0, 4):
         plugin["config_version"] = LATEST_CONFIG_VERSION
@@ -565,7 +590,7 @@ def _migrate_legacy_config(data: Any) -> Any:
 
 
 class Settings(PluginConfigBase):
-    """QQ 空间插件的全部可配置项。"""
+    """麦麦QQ空间插件的全部可配置项。"""
 
     plugin: General = Field(default_factory=General)
     connection: Connection = Field(default_factory=Connection)

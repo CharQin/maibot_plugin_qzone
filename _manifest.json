@@ -1,17 +1,17 @@
 {
   "manifest_version": 2,
   "id": "local.maibot-qzone",
-  "version": "1.0.7",
-  "name": "QQ 空间",
-  "description": "基于饰乐的 astrbot_plugin_qzone 原作适配到 MaiBot：查看好友动态、发送图文说说、点赞、AI 评论、管理员审核和直观定时发布，配置项完整汉化。",
+  "version": "1.0.8",
+  "name": "麦麦QQ空间",
+  "description": "MaiBot QQ 空间插件：查看好友动态、发送图文说说、点赞、AI 写帖与评论、管理员审核和可视化定时任务。",
   "author": {
-    "name": "CharQin（MaiBot 适配） / 原作：饰乐",
+    "name": "CharQin",
     "url": "https://github.com/CharQin"
   },
   "license": "AGPL-3.0",
   "urls": {
     "repository": "https://github.com/CharQin/maibot_plugin_qzone",
-    "homepage": "https://github.com/Zhalstar/astrbot_plugin_qzone"
+    "homepage": "https://github.com/CharQin/maibot_plugin_qzone"
   },
   "host_application": {
     "min_version": "1.4.9",
@@ -51,6 +51,7 @@
     "send.image",
     "message.get_by_id",
     "message.get_recent",
+    "message.get_by_time_in_chat",
     "llm.generate",
     "llm.get_available_models",
     "personality.get_current",

@@ -18,3 +18,4 @@ venv/
 
 # Packaged release artifacts
 *.zip
+.artifacts/

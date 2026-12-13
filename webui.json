@@ -3,8 +3,8 @@
   "pages": [
     {
       "id": "overview",
-      "title": "QQ 空间连接",
-      "description": "检查当前实际使用的空间账号。首次连接时会向 QQ 适配器请求登录状态。",
+      "title": "麦麦QQ空间状态",
+      "description": "检查当前连接的空间账号、待审核稿件数和定时任务计划。",
       "icon": "settings",
       "queries": {
         "status": {
@@ -42,14 +42,36 @@
               }
             }
           ]
+        },
+        {
+          "type": "grid",
+          "columns": 2,
+          "children": [
+            {
+              "type": "stat",
+              "label": "待审核稿件",
+              "value": {
+                "source": "status",
+                "field": "pending_reviews"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "下次定时计划",
+              "value": {
+                "source": "status",
+                "field": "schedule_status"
+              }
+            }
+          ]
         }
       ]
     },
     {
       "id": "feed",
-      "title": "QQ 空间好友动态",
+      "title": "麦麦QQ空间好友动态",
       "icon": "list",
-      "description": "只读预览；发布、评论和删除请在 QQ 会话操作。",
+      "description": "只读预览；发布、评论、审核和删除请在 QQ 会话操作。",
       "queries": {
         "feed": {
           "api": "webui_feed",

@@ -7,11 +7,12 @@ from time import monotonic
 
 COMMAND = (
     r"^/?(?P<verb>空间帮助|查看访客|审核列表|查看稿件|审稿|通过稿件|通过审核|过稿|"
-    r"拒绝稿件|拒绝审核|拒稿|撤稿|看说说|查看说说|赞说说|评说说|评论说说|读说说|"
-    r"发说说|写说说|删说说|回评|回复评论)(?=$|\s|\[|@)\s*(?P<args>[\s\S]*)$"
+    r"拒绝稿件|拒绝审核|拒稿|改稿|编辑稿件|重写|重生成|撤稿|看说说|查看说说|赞说说|"
+    r"评说说|评论说说|读说说|发说说|写说说|删说说|回评|回复评论)"
+    r"(?=$|\s|\[|@|[0-9]|#)\s*(?P<args>[\s\S]*)$"
 )
 COMMAND_RE = re.compile(COMMAND)
-QQ = re.compile(r"[0-9]{1,12}")
+QQ = re.compile(r"[1-9][0-9]{0,11}")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES = 9
 
@@ -23,10 +24,12 @@ def command_parts(groups, message):
         if seg.get("type") == "text":
             pieces.append(str(seg.get("data") or ""))
         elif seg.get("type") == "at":
-            target = str(seg["data"].get("target_user_id") or "")
+            data = seg.get("data")
+            target = str(data.get("target_user_id") or "") if isinstance(data, dict) else ""
             if not "".join(pieces).strip() and target == str(message.get("account_id")):
                 continue
-            pieces.append(f" @{target} ")
+            if target:
+                pieces.append(f" @{target} ")
     raw = COMMAND_RE.fullmatch("".join(pieces).strip())
     if raw and raw["verb"] == groups.get("verb"):
         return raw["verb"], raw["args"].strip()
@@ -35,7 +38,8 @@ def command_parts(groups, message):
 
 def feed_args(args, default_count):
     m = re.fullmatch(
-        r"(?:@([0-9]{1,12})(?:\s+|$))?(?:([0-9]{1,4})(?:\s*~\s*([0-9]{1,4}))?)?", args
+        r"(?:@([1-9][0-9]{0,11})(?:\s+|$))?(?:([0-9]{1,4})(?:\s*[~-]\s*([0-9]{1,4}))?)?",
+        args,
     )
     if not m:
         raise ValueError("用法：看说说 [@QQ号] [序号或范围]，例如 看说说 @12345 1~3")
