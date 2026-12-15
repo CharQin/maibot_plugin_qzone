@@ -143,6 +143,7 @@ class QzonePlugin(MaiBotPlugin):
                 cfg.ai,
                 timezone_name=cfg.schedule.timezone,
                 reply_prompt=cfg.reply.reply_prompt,
+                reply_model=cfg.reply.reply_model,
                 fetcher=self.fetcher,
                 available_models=self.available_models,
             ),
@@ -241,23 +242,33 @@ class QzonePlugin(MaiBotPlugin):
                 await self._load_locked()
 
     def get_webui_config_schema(self, **kwargs):
-        """使用 on_load 缓存的宿主模型列表生成模型下拉框（含看图模型）。"""
+        """使用 on_load 缓存的宿主模型列表为所有场景模型字段生成下拉框。"""
         schema = super().get_webui_config_schema(**kwargs)
         if not self.available_models:
             return schema
-        ai_fields = schema.get("sections", {}).get("ai", {}).get("fields", {})
-        if not isinstance(ai_fields, dict):
+        sections = schema.get("sections", {})
+        if not isinstance(sections, dict):
             return schema
-        for field_name, default_label in (
-            ("model", "宿主默认模型"),
-            ("vision_model", "自动选择（优先 vlm）"),
-        ):
-            field = ai_fields.get(field_name)
+        targets = (
+            ("ai", "model", "宿主默认模型"),
+            ("ai", "post_model", "跟随默认 AI 模型"),
+            ("ai", "comment_model", "跟随默认 AI 模型"),
+            ("ai", "vision_model", "自动选择（优先 vlm）"),
+            ("reply", "reply_model", "跟随默认 AI 模型"),
+        )
+        for section_name, field_name, default_label in targets:
+            section_fields = sections.get(section_name, {}).get("fields", {})
+            field = (
+                section_fields.get(field_name)
+                if isinstance(section_fields, dict)
+                else None
+            )
             if not isinstance(field, dict):
                 continue
             current = ""
             if self._plugin_config_instance is not None:
-                current = str(getattr(self.config.ai, field_name, "") or "").strip()
+                section_cfg = getattr(self.config, section_name, None)
+                current = str(getattr(section_cfg, field_name, "") or "").strip()
             choices = [HOST_DEFAULT_MODEL]
             choices.extend(self.available_models)
             if current and current not in choices:

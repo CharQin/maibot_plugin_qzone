@@ -3,7 +3,7 @@
 
 [plugin]                         # 基础设置
 enabled = true                   # 是否启用插件
-config_version = "1.0.9"         # 配置结构版本，请勿手动修改
+config_version = "1.0.10"        # 配置结构版本，请勿手动修改
 admins = []                      # 管理员 QQ 号，允许直接发帖、删帖、查看访客和审核稿件
 review_notify_stream = ""        # 新稿件额外通知到的聊天流；定时发帖/评论/回评需审核时也会推送至此
 
@@ -18,7 +18,9 @@ count = 3                        # 默认查看条数
 cards = false                    # 是否发送图文卡片
 
 [ai]                             # AI 设置
-model = ""                       # AI 模型任务；留空使用宿主默认
+model = ""                       # 默认兜底 AI 模型任务；留空使用宿主默认
+post_model = ""                  # 写说说独立模型任务；留空跟随默认 AI 模型
+comment_model = ""               # 评论说说独立模型任务；留空跟随默认 AI 模型
 post_prompt = "## 找出一个你感兴趣的主题来写一句吐槽或感慨，注意精简"  # 自动写帖提示词（支持 {current_time} / {scene}）
 comment_prompt = "生成一句简短、直接、贴题、犀利的评论, 不要解释、不做自我描述、不分选项"  # 评论提示词
 history_stream = ""              # 写说说参考的单个聊天流
@@ -46,6 +48,7 @@ ignore_users = []                # 自动评论忽略名单（QQ 号）
 ignore_groups = []               # 自动评论忽略群聊（群号）
 
 [reply]                          # 回评设置
+reply_model = ""                 # 回评独立模型任务；留空跟随默认 AI 模型
 reply_prompt = "这条帖子收到了一条评论，请回复此条评论, 不要解释、不做自我描述、不分选项"  # 回评提示词（手动与自动回评共用）
 auto_reply_enabled = false       # 是否定时检查自己近期说说的新评论并自动回评
 auto_reply_require_review = true # 自动回评是否先推送管理员审核

@@ -23,7 +23,7 @@ _LEGACY_DEFAULT_REPLY_PROMPTS = {
     DEFAULT_REPLY_PROMPT,
 }
 HOST_DEFAULT_MODEL = "__host_default__"
-LATEST_CONFIG_VERSION = "1.0.9"
+LATEST_CONFIG_VERSION = "1.0.10"
 TARGET_SCOPE_TYPE = Literal["friends_and_groups", "friends_only", "groups_only"]
 TARGET_SCOPE_CHOICES = {
     "friends_and_groups": "好友与所有群成员",
@@ -213,10 +213,24 @@ class AI(PluginConfigBase):
 
     model: str = _ui_field(
         "",
-        label="AI 模型",
-        hint="自动读取麦麦当前配置的模型任务；留空使用宿主默认模型。",
+        label="默认 AI 模型",
+        hint="各场景未单独指定模型时使用的兜底模型任务；留空使用宿主默认模型。",
         widget="input",
-        placeholder="留空使用默认模型",
+        placeholder="留空使用宿主默认模型",
+    )
+    post_model: str = _ui_field(
+        "",
+        label="写说说模型",
+        hint="手动和定时写说说时独立使用的模型任务；留空则跟随「默认 AI 模型」。",
+        widget="input",
+        placeholder="留空跟随默认 AI 模型",
+    )
+    comment_model: str = _ui_field(
+        "",
+        label="评论说说模型",
+        hint="评论他人说说时独立使用的模型任务；留空则跟随「默认 AI 模型」。",
+        widget="input",
+        placeholder="留空跟随默认 AI 模型",
     )
     post_prompt: str = _ui_field(
         DEFAULT_POST_PROMPT,
@@ -284,7 +298,7 @@ class AI(PluginConfigBase):
     vision_model: str = _ui_field(
         "",
         label="看图模型",
-        hint="评论带图说说时使用的视觉模型任务（例如 vlm）；留空自动优先使用宿主 vlm 任务或当前 AI 模型。",
+        hint="评论/回评带图说说时使用的视觉模型任务（例如 vlm）；留空自动优先使用宿主 vlm 任务或对应场景模型。",
         widget="input",
         placeholder="留空自动选择（优先 vlm）",
     )
@@ -415,6 +429,13 @@ class ReplySettings(PluginConfigBase):
     __ui_icon__ = "reply"
     __ui_order__ = 5
 
+    reply_model: str = _ui_field(
+        "",
+        label="回评模型",
+        hint="回复评论时独立使用的模型任务（手动回评与自动回评共用）；留空则跟随「默认 AI 模型」。",
+        widget="input",
+        placeholder="留空跟随默认 AI 模型",
+    )
     reply_prompt: str = _ui_field(
         DEFAULT_REPLY_PROMPT,
         label="回评提示词",
@@ -749,8 +770,12 @@ def _migrate_legacy_config(data: Any) -> Any:
     if not isinstance(plugin, dict):
         return migrated
     version = _version_tuple(plugin.get("config_version"))
+    if version >= (1, 0, 10):
+        _migrate_v109_fields(migrated)
+        return migrated
     if version >= (1, 0, 9):
         _migrate_v109_fields(migrated)
+        plugin["config_version"] = LATEST_CONFIG_VERSION
         return migrated
 
     if version < (1, 0, 4):

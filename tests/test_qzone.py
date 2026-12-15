@@ -815,7 +815,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(settings.plugin.config_version, "1.0.9")
+        self.assertEqual(settings.plugin.config_version, "1.0.10")
         self.assertEqual(settings.comment.read_prob_permille, 350)
         self.assertTrue(settings.schedule.publish_enabled)
         self.assertEqual(settings.schedule.publish_repeat, "weekdays")
@@ -835,12 +835,12 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         v106 = Settings.model_validate(
             {"plugin": {"config_version": "1.0.6"}}
         )
-        self.assertEqual(v106.plugin.config_version, "1.0.9")
+        self.assertEqual(v106.plugin.config_version, "1.0.10")
 
         v107 = Settings.model_validate(
             {"plugin": {"config_version": "1.0.7"}}
         )
-        self.assertEqual(v107.plugin.config_version, "1.0.9")
+        self.assertEqual(v107.plugin.config_version, "1.0.10")
         self.assertTrue(v107.schedule.publish_require_review)
 
         v108 = Settings.model_validate(
@@ -853,7 +853,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v108.plugin.config_version, "1.0.9")
+        self.assertEqual(v108.plugin.config_version, "1.0.10")
         self.assertEqual(v108.schedule.publish_jitter_minutes, 60)
         self.assertEqual(v108.schedule.publish_offset_before, 0)
         self.assertEqual(v108.schedule.publish_offset_after, 0)
@@ -870,7 +870,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v103.plugin.config_version, "1.0.9")
+        self.assertEqual(v103.plugin.config_version, "1.0.10")
         self.assertEqual(v103.schedule.publish_repeat, "daily")
         self.assertEqual(v103.schedule.comment_repeat, "tuesday")
 
@@ -884,7 +884,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertEqual(v104.plugin.config_version, "1.0.9")
+        self.assertEqual(v104.plugin.config_version, "1.0.10")
         self.assertEqual(v104.schedule.publish_repeat, "friday")
         self.assertEqual(v104.schedule.publish_jitter_minutes, 0)
 
@@ -1474,6 +1474,54 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("已删除短编号 1", ok_del["content"])
         self.assertIn("delete_qzone_msg", dict(self.host.actions))
+
+    async def test_per_scene_model_routing_and_dropdowns(self):
+        self.cfg["ai"].update(
+            model="default",
+            post_model="writer",
+            comment_model="fast",
+            vision_model="vlm_custom",
+        )
+        self.cfg["reply"]["reply_model"] = "replyer"
+        await self.reload()
+
+        schema = self.plugin.get_webui_config_schema()
+        for sec, field in (
+            ("ai", "model"),
+            ("ai", "post_model"),
+            ("ai", "comment_model"),
+            ("ai", "vision_model"),
+            ("reply", "reply_model"),
+        ):
+            meta = schema["sections"][sec]["fields"][field]
+            self.assertEqual(meta["ui_type"], "select", f"{sec}.{field}")
+
+        called_models = []
+
+        async def record_generate(prompt, model="", **kwargs):
+            called_models.append(model)
+            return {"success": True, "response": "测试输出"}
+
+        post = Post(uin=22222, tid="p1", name="甲", text="晴天")
+        comment = Comment(uin=33333, nickname="乙", content="真好", create_time=1, tid="c1")
+
+        with patch.object(self.plugin.ctx.llm, "generate", side_effect=record_generate):
+            await self.plugin.service.llm.generate_post(topic="测试")
+            await self.plugin.service.llm.generate_comment(post)
+            await self.plugin.service.llm.generate_reply(post, comment)
+
+        self.assertEqual(called_models, ["writer", "fast", "replyer"])
+
+        # 当单独场景模型留空时，自动回退至 ai.model（默认 AI 模型）
+        self.cfg["ai"].update(model="planner", post_model="", comment_model="")
+        self.cfg["reply"]["reply_model"] = ""
+        await self.reload()
+        called_models.clear()
+        with patch.object(self.plugin.ctx.llm, "generate", side_effect=record_generate):
+            await self.plugin.service.llm.generate_post(topic="测试")
+            await self.plugin.service.llm.generate_comment(post)
+            await self.plugin.service.llm.generate_reply(post, comment)
+        self.assertEqual(called_models, ["planner", "planner", "planner"])
 
 
 if __name__ == "__main__":

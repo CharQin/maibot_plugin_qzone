@@ -47,6 +47,7 @@ class LLMAction:
         *,
         timezone_name: str = "Asia/Shanghai",
         reply_prompt: str | None = None,
+        reply_model: str | None = None,
         fetcher=None,
         available_models: list[str] | None = None,
     ):
@@ -55,6 +56,7 @@ class LLMAction:
         self.timezone_name = timezone_name or "Asia/Shanghai"
         self.fetcher = fetcher
         self.available_models = list(available_models or ())
+        self.reply_model = str(reply_model or "").strip()
         self.reply_prompt = (
             str(reply_prompt).strip()
             if reply_prompt is not None and str(reply_prompt).strip()
@@ -80,14 +82,34 @@ class LLMAction:
             .strip()
         )
 
-    def _resolve_vision_model(self) -> str:
-        configured = str(getattr(self.ai, "vision_model", "") or "").strip()
-        if configured and configured != HOST_DEFAULT_MODEL:
+    @staticmethod
+    def _normalize_model_choice(value: str | None) -> str:
+        name = str(value or "").strip()
+        return "" if not name or name == HOST_DEFAULT_MODEL else name
+
+    def _resolve_scene_model(self, scene: str) -> str:
+        default_model = self._normalize_model_choice(getattr(self.ai, "model", ""))
+        if scene == "post":
+            return (
+                self._normalize_model_choice(getattr(self.ai, "post_model", ""))
+                or default_model
+            )
+        if scene == "comment":
+            return (
+                self._normalize_model_choice(getattr(self.ai, "comment_model", ""))
+                or default_model
+            )
+        if scene == "reply":
+            return self._normalize_model_choice(self.reply_model) or default_model
+        return default_model
+
+    def _resolve_vision_model(self, scene: str = "comment") -> str:
+        configured = self._normalize_model_choice(getattr(self.ai, "vision_model", ""))
+        if configured:
             return configured
         if "vlm" in self.available_models:
             return "vlm"
-        base = str(getattr(self.ai, "model", "") or "").strip()
-        return "" if base == HOST_DEFAULT_MODEL else base
+        return self._resolve_scene_model(scene)
 
     @staticmethod
     def _encode_image_file_to_data_url(path: Path) -> str | None:
@@ -210,7 +232,7 @@ class LLMAction:
                     {"role": "system", "content": system_content},
                     {"role": "user", "content": vision_parts},
                 ]
-                vision_model = self._resolve_vision_model()
+                vision_model = self._resolve_vision_model(scene)
                 try:
                     result = await self.ctx.llm.generate(
                         vision_prompt, model=vision_model
@@ -237,7 +259,7 @@ class LLMAction:
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_content},
         ]
-        model = "" if self.ai.model == HOST_DEFAULT_MODEL else self.ai.model
+        model = self._resolve_scene_model(scene)
         last_error = "宿主未返回可用文本"
         for attempt in range(2):
             try:
