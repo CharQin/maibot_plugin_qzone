@@ -551,7 +551,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         server = web.TCPSite(runner, "127.0.0.1", 0)
         await server.start()
         url = f"http://127.0.0.1:{runner.addresses[0][1]}/visitor"
-        with patch.object(self.plugin.service.backend, "VISITOR_URL", url):
+        with patch.multiple(
+            self.plugin.service.backend,
+            VISITOR_URL=url,
+            _validate_request_url=lambda _url: None,
+        ):
             await self.cmd("查看访客")
             self.assertIn("暂无访客", self.host.sent[-1])
         self.assertEqual([s[0] for s in state], ["test", "renewed"])
@@ -605,6 +609,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             VISITOR_URL=root + "/visitor",
             LIST_URL=root + "/list",
             DOLIKE_URL=root + "/like",
+            _validate_request_url=lambda _url: None,
         ):
             await self.cmd("查看访客")
             self.assertIn("暂无访客", self.host.sent[-1])
@@ -645,6 +650,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             LIST_URL=root + "/list",
             DETAIL_URL=root + "/detail",
             DELETE_URL=root + "/delete",
+            _validate_request_url=lambda _url: None,
         ):
             await self.cmd("/发说说 晴天")
             self.assertIn("已发布", self.host.sent[-1])
@@ -1522,6 +1528,54 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             await self.plugin.service.llm.generate_comment(post)
             await self.plugin.service.llm.generate_reply(post, comment)
         self.assertEqual(called_models, ["planner", "planner", "planner"])
+
+    async def test_web_api_enforces_https_and_like_keeps_http_key_only(self):
+        from maibot_qzone.core.api.web.web_api import QzoneAPI
+        from maibot_qzone.core.model import Post
+
+        self.cfg["connection"]["backend"] = "web"
+        await self.reload()
+        backend = self.plugin.service.backend
+
+        # 所有接口 URL 常量均必须为 HTTPS，不再暴露明文 HTTP 端点常量
+        self.assertFalse(hasattr(QzoneAPI, "LIKE_BASE_URL"))
+        for attr in dir(QzoneAPI):
+            if attr.endswith("_URL"):
+                value = getattr(QzoneAPI, attr)
+                self.assertTrue(
+                    str(value).startswith("https://"),
+                    f"{attr} must use https://, got {value!r}",
+                )
+
+        # QzoneHttpClient.request 必须拒绝任何明文 HTTP 请求，防止凭据明文传输
+        with self.assertRaises(ValueError):
+            await backend.request(
+                "POST",
+                "http://user.qzone.qq.com/proxy/domain/w.qzone.qq.com/cgi-bin/likes/internal_dolike_app",
+                params={"g_tk": "123"},
+            )
+
+        # like() 必须通过 HTTPS 的 DOLIKE_URL 发送请求，仅 unikey/curkey 保留 http:// 兼容字段值
+        captured = []
+
+        async def fake_request(method, url, *, params=None, data=None, **kwargs):
+            captured.append((method, url, params, data))
+            return {"code": 0}
+
+        post = Post(uin=22222, tid="tid123", name="甲", text="测试")
+        with patch.object(backend, "request", side_effect=fake_request):
+            resp = await backend.like(post)
+
+        self.assertTrue(resp.ok)
+        self.assertEqual(len(captured), 1)
+        method, url, params, data = captured[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, QzoneAPI.DOLIKE_URL)
+        self.assertTrue(url.startswith("https://"))
+        self.assertIn("g_tk", params)
+        self.assertEqual(data["unikey"], "http://user.qzone.qq.com/22222/mood/tid123")
+        self.assertEqual(data["curkey"], "http://user.qzone.qq.com/22222/mood/tid123")
+        self.assertTrue(data["qzreferrer"].startswith("https://"))
 
 
 if __name__ == "__main__":

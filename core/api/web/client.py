@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -33,6 +34,12 @@ class QzoneHttpClient:
     async def close(self):
         await self._session.close()
 
+    @staticmethod
+    def _validate_request_url(url: str) -> None:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError("QQ 空间接口请求必须使用 HTTPS，禁止明文 HTTP 传输凭据")
+
     async def request(
         self,
         method: str,
@@ -45,6 +52,7 @@ class QzoneHttpClient:
         retry: int = 0,
         transport_retry: int = 0,
     ) -> dict[str, Any]:
+        self._validate_request_url(url)
         ctx = await self.session.get_ctx()
         request_headers = {**ctx.headers(), **(headers or {})}
         request_timeout = aiohttp.ClientTimeout(

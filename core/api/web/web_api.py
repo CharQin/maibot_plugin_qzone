@@ -34,8 +34,6 @@ class QzoneAPI(QzoneHttpClient, QzoneBackend):
     """QQ 空间 HTTP API 封装"""
 
     BASE_URL = "https://user.qzone.qq.com"
-    # 点赞接口的 unikey/curkey 必须是 http://，用 https:// 时 QQ 可能返回成功但不真正记赞。
-    LIKE_BASE_URL = "http://user.qzone.qq.com"
     UPLOAD_IMAGE_URL = "https://up.qzone.qq.com/cgi-bin/upload/cgi_upload_image"
     EMOTION_URL = "https://user.qzone.qq.com/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_publish_v6"
     DOLIKE_URL = "https://user.qzone.qq.com/proxy/domain/w.qzone.qq.com/cgi-bin/likes/internal_dolike_app"
@@ -241,11 +239,21 @@ class QzoneAPI(QzoneHttpClient, QzoneBackend):
         )
         return ApiResponse.from_raw(raw)
 
+    @staticmethod
+    def _build_like_key(post: Post) -> str:
+        """构造点赞接口的 unikey/curkey 字段值（仅用于表单字段兼容，非请求 URL）。
+
+        QQ 空间后端要求 unikey/curkey 字段值使用 http:// 前缀，否则可能返回成功但不真正记赞；
+        实际点赞请求始终通过 HTTPS 发送至 DOLIKE_URL。
+        """
+        return f"http://user.qzone.qq.com/{post.uin}/mood/{post.tid}"
+
     async def like(self, post: Post) -> ApiResponse:
         """
         点赞指定说说
         """
         ctx = await self.session.get_ctx()
+        like_key = self._build_like_key(post)
         raw = await self.request(
             "POST",
             self.DOLIKE_URL,
@@ -255,8 +263,8 @@ class QzoneAPI(QzoneHttpClient, QzoneBackend):
             data={
                 "qzreferrer": f"{self.BASE_URL}/{ctx.uin}",  # 来源
                 "opuin": ctx.uin,  # 操作者QQ
-                "unikey": f"{self.LIKE_BASE_URL}/{post.uin}/mood/{post.tid}",  # 动态唯一标识
-                "curkey": f"{self.LIKE_BASE_URL}/{post.uin}/mood/{post.tid}",  # 要操作的动态对象
+                "unikey": like_key,  # 动态唯一标识（仅字段值需 http:// 兼容）
+                "curkey": like_key,  # 要操作的动态对象（仅字段值需 http:// 兼容）
                 "appid": 311,  # 应用ID(说说:311)
                 "from": 1,  # 来源
                 "typeid": 0,  # 类型ID
