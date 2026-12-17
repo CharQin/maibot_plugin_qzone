@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.0.11
+
+### 安全修复
+
+- **强制 HTTPS 传输登录凭据**：在 `QzoneHttpClient.request()` 入口新增 HTTPS URL 强校验，拒绝任何明文 HTTP 请求，防止 `skey`、`p_skey` Cookie 与 `g_tk` 参数经明文传输；移除 `QzoneAPI.LIKE_BASE_URL` 端点常量，改为 `_build_like_key()` 仅生成点赞表单兼容字段 `unikey`/`curkey`，实际点赞请求固定走 HTTPS 的 `DOLIKE_URL`。
+
 ## v1.0.10
 
 ### 新功能与优化

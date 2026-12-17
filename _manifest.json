@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "local.maibot-qzone",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "name": "麦麦QQ空间",
   "description": "MaiBot QQ 空间插件：查看好友动态、发送图文说说、点赞、AI 写帖与评论、管理员审核和可视化定时任务。",
   "author": {
